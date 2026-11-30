@@ -266,8 +266,8 @@ def _subagent_facts(parent_path):
 # session compacted, which looked still only because Claude Code hadn't written its newest entries yet.
 SUBAGENT_FRESH_SECS = 3
 
-# Real subagent compactions under the cutoff came at most 7.5 s after the subagent's last write; the main
-# session's own came minutes to days after any subagent's.
+# Real subagent compactions under the cutoff came at most 7.5 s after the subagent's last write, and none of
+# the main session's own came within 10 s of one.
 SUBAGENT_RECENT_SECS = 10
 
 
