@@ -19,8 +19,9 @@ of it, whichever is lower; without that variable neither rule applies.
     long reply, whose output the parent's count leaves out.
   - The transcript written last, among the parent's and its subagents', is a
     subagent's, from the last 3 s, with a context at or over the cutoff, and the
-    parent's hasn't changed for 5 s. It's checked after a 0.5 s wait, which lets
-    the transcript writes Claude Code still has pending land.
+    parent's hasn't changed for 5 s.
+Each is checked after a 0.5 s wait, which lets the transcript writes Claude Code
+still has pending land.
 Both rules run before the "!", "=" and handoff rules below, so subagents compact
 in those windows too. Known limits: a subagent on a model whose own window is
 under CLAUDE_CODE_AUTO_COMPACT_WINDOW compacts below the cutoff, so it's blocked
@@ -270,6 +271,9 @@ SUBAGENT_FRESH_SECS = 3
 # the main session's own came within 10 s of one.
 SUBAGENT_RECENT_SECS = 10
 
+# Long enough for the transcript writes Claude Code still has pending to land.
+SETTLE_SECS = 0.5
+
 
 def _subagent_compacting(f, cutoff, settled=True):
     # A compaction follows an entry its context has just made, which Claude Code writes about 0.1 s
@@ -344,18 +348,21 @@ def _log_auto(decision, rule):
 
 
 if trigger == "auto":
-    # Claude Code 2.1.300+ omits agent_id when a subagent compacts, so infer it: one under the cutoff while a
-    # subagent writes, or a big subagent transcript written after the main session's while that sits still.
+    # Claude Code 2.1.300+ omits agent_id when a subagent compacts, so infer it.
     trigger_tokens = _auto_compact_trigger_tokens()
     parent_tokens = _last_context_tokens(transcript_path)
     cutoff = math.ceil(min(trigger_tokens * 0.85, trigger_tokens - 60000)) if trigger_tokens else 0
     cutoff = cutoff if cutoff > 0 else None
     facts = _subagent_facts(transcript_path)
-    if cutoff and 0 < parent_tokens < cutoff and _subagent_wrote_recently(facts):
-        _log_auto("pass", "parent-under-cutoff")
-        sys.exit(0)
-    if cutoff and _subagent_compacting(facts, cutoff, settled=False):
-        time.sleep(0.5)   # long enough for pending transcript writes to land
+    if cutoff and 0 < parent_tokens < cutoff:
+        if not _subagent_wrote_recently(facts):
+            time.sleep(SETTLE_SECS)
+            facts = _subagent_facts(transcript_path)
+        if _subagent_wrote_recently(facts):
+            _log_auto("pass", "parent-under-cutoff")
+            sys.exit(0)
+    elif cutoff and _subagent_compacting(facts, cutoff, settled=False):
+        time.sleep(SETTLE_SECS)
         facts = _subagent_facts(transcript_path)
         if _subagent_compacting(facts, cutoff):
             _log_auto("pass", "subagent-transcript")

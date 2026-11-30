@@ -435,12 +435,17 @@ def test_a_fork_whose_subagent_files_cannot_be_carried_is_still_written(forking,
             "agent-a1b2c3d4e5f6a7b8c.meta.json (Permission denied))") in reason
 
 
-def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_path):
+@pytest.mark.parametrize("parent_ctx, parent_age, subagent_ctx", [
+    (CUTOFF + 15000, 30, CUTOFF + 30000), (CUTOFF - 1, 30, CUTOFF - 20000), (CUTOFF - 1, 1, CUTOFF + 30000),
+], ids=["over the cutoff", "under it, a small subagent", "under it, a busy main session"])
+def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_path, parent_ctx, parent_age,
+                                                                   subagent_ctx):
     def subagent_writes():
         with (tmp_path / "t" / "subagents" / "agent-a1b2c3d4e5f6a7b8c.jsonl").open("a") as f:
             f.write(json.dumps({"type": "user", "uuid": "s2", "isSidechain": True}) + "\n")
 
-    big.subagent(CUTOFF + 30000, age=90)   # its last write was before a slow tool call
+    big.parent(parent_ctx, age=parent_age)
+    big.subagent(subagent_ctx, age=90)   # its last write was before a slow tool call
     assert big.decide_racing(subagent_writes) is None
 
 
