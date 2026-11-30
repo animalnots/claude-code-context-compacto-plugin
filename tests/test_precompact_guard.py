@@ -257,13 +257,14 @@ def test_a_main_session_under_the_cutoff_while_a_subagent_writes_still_means_a_s
 
 @pytest.mark.parametrize("parent_age, subagent_age", [(0, None), (0, 12), (0, 3600), (1800, None)],
                          ids=["right after a reply", "subagent quiet 12 s", "subagent quiet an hour", "idle"])
-def test_a_main_session_under_the_cutoff_with_no_subagent_writing_is_the_main_session(big, parent_age, subagent_age):
+def test_in_a_plain_pane_no_daemon_watches_a_main_session_under_the_cutoff_compacts_natively(big, parent_age,
+                                                                                           subagent_age):
     big.parent(CUTOFF - 1, age=parent_age)
     if subagent_age is not None:
         big.subagent(CUTOFF - 1, age=subagent_age)
-    assert PASSED in big.decide()
+    assert big.decide() is None
     [line] = big.log()
-    assert f" decision=refuse rule=main-session parent_ctx={CUTOFF - 1} cutoff={CUTOFF} " in line
+    assert f" decision=pass rule=main-under-cutoff parent_ctx={CUTOFF - 1} cutoff={CUTOFF} " in line
 
 
 def test_a_subagent_written_8_s_before_still_compacts_natively_under_the_cutoff(big):
@@ -278,6 +279,13 @@ def test_in_an_equals_window_a_main_session_under_the_cutoff_waits_for_the_hando
     big.parent(CUTOFF - 1, age=0)
     assert "compaction waits for /compact-handoff" in big.decide()
     assert " decision=refuse rule=handoff " in big.log()[0]
+
+
+def test_in_a_bang_window_a_main_session_under_the_cutoff_is_still_refused(big):
+    big.window("gloss!")
+    big.parent(CUTOFF - 1, age=0)
+    assert "opts this session out of auto-compaction" in big.decide()
+    assert " decision=refuse rule=bang-window " in big.log()[0]
 
 
 def test_a_manual_compaction_always_goes_to_the_main_session(big):
@@ -435,11 +443,13 @@ def test_a_fork_whose_subagent_files_cannot_be_carried_is_still_written(forking,
             "agent-a1b2c3d4e5f6a7b8c.meta.json (Permission denied))") in reason
 
 
-@pytest.mark.parametrize("parent_ctx, parent_age, subagent_ctx", [
-    (CUTOFF + 15000, 30, CUTOFF + 30000), (CUTOFF - 1, 30, CUTOFF - 20000), (CUTOFF - 1, 1, CUTOFF + 30000),
+@pytest.mark.parametrize("parent_ctx, parent_age, subagent_ctx, rule", [
+    (CUTOFF + 15000, 30, CUTOFF + 30000, "subagent-transcript"),
+    (CUTOFF - 1, 30, CUTOFF - 20000, "parent-under-cutoff"),
+    (CUTOFF - 1, 1, CUTOFF + 30000, "parent-under-cutoff"),
 ], ids=["over the cutoff", "under it, a small subagent", "under it, a busy main session"])
 def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_path, parent_ctx, parent_age,
-                                                                   subagent_ctx):
+                                                                   subagent_ctx, rule):
     def subagent_writes():
         with (tmp_path / "t" / "subagents" / "agent-a1b2c3d4e5f6a7b8c.jsonl").open("a") as f:
             f.write(json.dumps({"type": "user", "uuid": "s2", "isSidechain": True}) + "\n")
@@ -447,6 +457,7 @@ def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_pat
     big.parent(parent_ctx, age=parent_age)
     big.subagent(subagent_ctx, age=90)   # its last write was before a slow tool call
     assert big.decide_racing(subagent_writes) is None
+    assert f" decision=pass rule={rule} " in big.log()[0]
 
 
 LEFT_TO_DAEMON = "the resume daemon compacts this pane once the turn ends"
@@ -460,6 +471,15 @@ def test_in_a_pane_the_daemon_watches_auto_compaction_waits_for_its_idle_prompt(
     assert big.want() == "55000\n"
     [line] = big.log()
     assert f" decision=refuse rule=daemon parent_ctx={CUTOFF + 15000} cutoff={CUTOFF} parent_age=" in line
+    assert not list((tmp_path / "proj" / ".claude" / "summaries").iterdir())
+
+
+def test_in_a_pane_the_daemon_watches_a_main_session_under_the_cutoff_waits_for_its_idle_prompt(big, tmp_path):
+    big.served()
+    big.parent(CUTOFF - 1, age=0)
+    assert LEFT_TO_DAEMON in big.decide()
+    assert big.want() == "55000\n"
+    assert f" decision=refuse rule=daemon parent_ctx={CUTOFF - 1} cutoff={CUTOFF} " in big.log()[0]
     assert not list((tmp_path / "proj" / ".claude" / "summaries").iterdir())
 
 

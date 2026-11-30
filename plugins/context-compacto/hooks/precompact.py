@@ -37,7 +37,10 @@ with no fork and no /resume. A compaction is also refused while this session's
 unless that handoff finished (see handoff.py). In any other pane the resume daemon
 watches, an auto compaction is refused with no fork too: it comes mid-turn, so the
 fork would miss the rest of the turn. The hook leaves <pane>.compactwant, and the
-daemon compacts the pane at its next idle prompt.
+daemon compacts the pane at its next idle prompt. Elsewhere, the main session's
+auto compaction under the cutoff runs natively: Claude Code also compacts early
+(a summary prepared in advance, an idle session), and a refused one comes back at
+the next prompt, so forking them would mean a new summary at every prompt.
 
 Usage:
   python precompact.py [model]
@@ -354,7 +357,8 @@ if trigger == "auto":
     cutoff = math.ceil(min(trigger_tokens * 0.85, trigger_tokens - 60000)) if trigger_tokens else 0
     cutoff = cutoff if cutoff > 0 else None
     facts = _subagent_facts(transcript_path)
-    if cutoff and 0 < parent_tokens < cutoff:
+    under_cutoff = bool(cutoff) and 0 < parent_tokens < cutoff
+    if under_cutoff:
         if not _subagent_wrote_recently(facts):
             time.sleep(SETTLE_SECS)
             facts = _subagent_facts(transcript_path)
@@ -397,6 +401,11 @@ if trigger == "auto":
         _log_auto("refuse", "daemon")
         print(json.dumps({"decision": "block",
                           "reason": "precompact: the resume daemon compacts this pane once the turn ends"}))
+        sys.exit(0)
+    if under_cutoff:
+        # Claude Code also compacts early, for a summary it prepares in advance or an idle session, and a refused
+        # one comes back at the next prompt, so forking them would mean a new summary at every prompt.
+        _log_auto("pass", "main-under-cutoff")
         sys.exit(0)
     _log_auto("refuse", "main-session")   # the plugin compacts it below, as the main session's
 
