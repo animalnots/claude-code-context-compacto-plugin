@@ -247,12 +247,37 @@ def test_without_subagent_transcripts_the_main_session_compacts_as_before(big):
     assert PASSED in big.decide()
 
 
-def test_a_main_session_under_the_cutoff_still_means_a_subagent(big):
+def test_a_main_session_under_the_cutoff_while_a_subagent_writes_still_means_a_subagent(big):
     big.parent(CUTOFF - 1, age=30)
     big.subagent(CUTOFF + 30000, age=1)
     assert big.decide() is None
     [line] = big.log()
     assert f" decision=pass rule=parent-under-cutoff parent_ctx={CUTOFF - 1} cutoff={CUTOFF} parent_age=" in line
+
+
+@pytest.mark.parametrize("parent_age, subagent_age", [(0, None), (0, 12), (0, 3600), (1800, None)],
+                         ids=["right after a reply", "subagent quiet 12 s", "subagent quiet an hour", "idle"])
+def test_a_main_session_under_the_cutoff_with_no_subagent_writing_is_the_main_session(big, parent_age, subagent_age):
+    big.parent(CUTOFF - 1, age=parent_age)
+    if subagent_age is not None:
+        big.subagent(CUTOFF - 1, age=subagent_age)
+    assert PASSED in big.decide()
+    [line] = big.log()
+    assert f" decision=refuse rule=main-session parent_ctx={CUTOFF - 1} cutoff={CUTOFF} " in line
+
+
+def test_a_subagent_written_8_s_before_still_compacts_natively_under_the_cutoff(big):
+    big.parent(CUTOFF - 1, age=30)
+    big.subagent(CUTOFF - 1, age=8)
+    assert big.decide() is None
+    assert " decision=pass rule=parent-under-cutoff " in big.log()[0]
+
+
+def test_in_an_equals_window_a_main_session_under_the_cutoff_waits_for_the_handoff(big):
+    big.window("gloss=")
+    big.parent(CUTOFF - 1, age=0)
+    assert "compaction waits for /compact-handoff" in big.decide()
+    assert " decision=refuse rule=handoff " in big.log()[0]
 
 
 def test_a_manual_compaction_always_goes_to_the_main_session(big):
@@ -422,7 +447,8 @@ def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_pat
 LEFT_TO_DAEMON = "the resume daemon compacts this pane once the turn ends"
 
 
-@pytest.mark.parametrize("conf", ["auto_resume=1\n", "auto_compact_at=265000\nauto_resume=1\n"])
+@pytest.mark.parametrize("conf", ["auto_resume=1\n", "auto_compact_at=265000\nauto_resume=1\n",
+                                  "auto_compact_at=265000\r\nauto_resume=1\r\n"])
 def test_in_a_pane_the_daemon_watches_auto_compaction_waits_for_its_idle_prompt(big, tmp_path, conf):
     big.served(conf=conf)
     assert LEFT_TO_DAEMON in big.decide()
@@ -443,7 +469,6 @@ def test_without_a_window_size_a_watched_pane_still_waits_for_the_daemon(hook):
     dict(conf="auto_compact_at=0\nauto_resume=1\n"),   # threshold compaction off
     dict(conf="auto_compact_at=300k\nauto_resume=1\n"),
     dict(conf="auto_compact_at=265000 \nauto_resume=1\n"),       # the daemon reads that as no number: off
-    dict(conf="auto_compact_at=265000\r\nauto_resume=1\r\n"),
     dict(conf=""),                                     # auto-resume off
     dict(ctx=None),                                    # the pane doesn't export its size
     dict(ctx="n/a"),

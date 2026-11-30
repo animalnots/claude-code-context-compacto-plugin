@@ -168,7 +168,8 @@ fi
 echo $$ > "$LOCK/pid"
 trap 'clear_markers; rm -rf "$LOCK"; echo "compacto-resume-daemon: stopped."; exit 0' INT TERM
 
-conf_get() { [ -f "$CONF" ] && grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+# handoff.py's daemon_conf reads values the same way; change both together.
+conf_get() { [ -f "$CONF" ] && grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' || true; }
 is_num()   { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
 pane_alive() { $TMUX_CMD list-panes -a -F '#{pane_id}' 2>/dev/null | grep -Fxq "$1"; }
 # -t target for pane $1, or status 1 if it's gone, 2 if ambiguous. psmux runs a server per session with

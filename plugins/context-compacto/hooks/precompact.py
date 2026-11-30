@@ -13,7 +13,10 @@ They are recognised by `agent_id` in the payload. Claude Code 2.1.300 and later
 don't send it, so an auto trigger counts as a subagent's when either rule below
 holds. The cutoff is 85% of CLAUDE_CODE_AUTO_COMPACT_WINDOW or 60k tokens short
 of it, whichever is lower; without that variable neither rule applies.
-  - The parent's context is under the cutoff.
+  - The parent's context is under the cutoff and a subagent's transcript changed
+    in the last 10 s. Claude Code compacts the main session under the cutoff too:
+    when it prepares a summary in advance, compacts an idle session, or follows a
+    long reply, whose output the parent's count leaves out.
   - The transcript written last, among the parent's and its subagents', is a
     subagent's, from the last 3 s, with a context at or over the cutoff, and the
     parent's hasn't changed for 5 s. It's checked after a 0.5 s wait, which lets
@@ -21,8 +24,9 @@ of it, whichever is lower; without that variable neither rule applies.
 Both rules run before the "!", "=" and handoff rules below, so subagents compact
 in those windows too. Known limits: a subagent on a model whose own window is
 under CLAUDE_CODE_AUTO_COMPACT_WINDOW compacts below the cutoff, so it's blocked
-while its parent is over the cutoff; and one compacting while the parent writes
-is blocked until a turn when the parent has been still for 5 s.
+while its parent is over the cutoff; one compacting while the parent writes is
+blocked until a turn when the parent has been still for 5 s; and the main session
+compacting under the cutoff while a subagent writes passes as that subagent's.
 Each decision on an auto compaction is a line in compactions.log in the signal
 directory.
 
@@ -262,6 +266,10 @@ def _subagent_facts(parent_path):
 # session compacted, which looked still only because Claude Code hadn't written its newest entries yet.
 SUBAGENT_FRESH_SECS = 3
 
+# Real subagent compactions under the cutoff came at most 7.5 s after the subagent's last write; the main
+# session's own came minutes to days after any subagent's.
+SUBAGENT_RECENT_SECS = 10
+
 
 def _subagent_compacting(f, cutoff, settled=True):
     # A compaction follows an entry its context has just made, which Claude Code writes about 0.1 s
@@ -270,6 +278,10 @@ def _subagent_compacting(f, cutoff, settled=True):
     return (f["subagent"] is not None and f["parent_age"] >= 5 and f["subagent_ctx"] >= cutoff
             and (not settled or (f["subagent_age"] < f["parent_age"]
                                  and f["subagent_age"] <= SUBAGENT_FRESH_SECS)))
+
+
+def _subagent_wrote_recently(f):
+    return f["subagent"] is not None and f["subagent_age"] <= SUBAGENT_RECENT_SECS
 
 
 def _auto_compact_trigger_tokens():
@@ -332,15 +344,14 @@ def _log_auto(decision, rule):
 
 
 if trigger == "auto":
-    # Claude Code 2.1.300+ omits agent_id when a subagent compacts, so infer it. The main session only
-    # auto-compacts about 25-33k short of its window, so one under the cutoff means a subagent. So does
-    # a big subagent transcript written after the main session's, while the main session's sits still.
+    # Claude Code 2.1.300+ omits agent_id when a subagent compacts, so infer it: one under the cutoff while a
+    # subagent writes, or a big subagent transcript written after the main session's while that sits still.
     trigger_tokens = _auto_compact_trigger_tokens()
     parent_tokens = _last_context_tokens(transcript_path)
     cutoff = math.ceil(min(trigger_tokens * 0.85, trigger_tokens - 60000)) if trigger_tokens else 0
     cutoff = cutoff if cutoff > 0 else None
     facts = _subagent_facts(transcript_path)
-    if cutoff and 0 < parent_tokens < cutoff:
+    if cutoff and 0 < parent_tokens < cutoff and _subagent_wrote_recently(facts):
         _log_auto("pass", "parent-under-cutoff")
         sys.exit(0)
     if cutoff and _subagent_compacting(facts, cutoff, settled=False):

@@ -313,6 +313,13 @@ def test_plain_window_still_compacts_at_the_threshold(rig):
     assert rig.typed()[0] == "/compact"
 
 
+def test_a_conf_saved_with_crlf_line_ends_still_sets_the_threshold(rig):
+    (rig.home / ".claude" / "precompact.conf").write_text(f"auto_compact_at={THRESH}\r\nauto_resume=1\r\n")
+    rig.start("gloss", 300000)
+    rig.wait_for("COMPACTED")
+    assert rig.typed()[0] == "/compact"
+
+
 @pytest.mark.parametrize("window,msgs,first", [("gloss=", 600000, "/compact-handoff"), ("gloss", 300000, "/compact")])
 def test_a_finished_turn_timed_in_days_counts_as_idle(rig, window, msgs, first):
     rig.start(window, msgs, done_for="1d 1h 7m")

@@ -97,11 +97,11 @@ def handoff_command():
 
 
 def daemon_conf(key):
-    """key's value as the daemon's conf_get reads it: from the last "key=" line, nothing stripped, "" when
-    there's none. None when the file can't be read.
+    """key's value as the daemon's conf_get reads it: from the last "key=" line, with CRs removed and nothing
+    else stripped, "" when there's none. None when the file can't be read.
 
-    Spaces and a CR are kept so that wherever this and the daemon could differ, a value reads as no number
-    and callers fall back to what they did without the daemon, rather than count on a step it won't take.
+    Spaces are kept so that wherever this and the daemon could differ, a value reads as no number and
+    callers fall back to what they did without the daemon, rather than count on a step it won't take.
     """
     try:
         text = (pathlib.Path.home() / ".claude" / "precompact.conf").read_bytes().decode("utf-8")
@@ -110,7 +110,7 @@ def daemon_conf(key):
     except (OSError, ValueError):
         return None
     values = [ln[len(key) + 1:] for ln in text.split("\n") if ln.startswith(key + "=")]
-    return values[-1] if values else ""
+    return values[-1].replace("\r", "") if values else ""
 
 
 def daemon_threshold_on():

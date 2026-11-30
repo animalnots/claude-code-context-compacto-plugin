@@ -76,7 +76,8 @@ def _replace_file(path, text):
     path = pathlib.Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:   # text mode on Windows would write CRLF
+        f.write(text)
     if path.exists():
         shutil.copymode(path, tmp)
     os.replace(tmp, path)
@@ -296,9 +297,10 @@ def _report_window(value):
         print("That's too small for the plugin to tell a subagent's compaction from the main session's, "
               "so it blocks both.")
         return
-    print(f"A subagent's compaction runs natively while its main session is under {ceiling}. Over it, "
-          f"one runs when the subagent's transcript was written last and its context is at or over "
-          f"{ceiling} too, while the main session's transcript has been still for 5 seconds.")
+    print(f"A subagent's compaction runs natively while its main session is under {ceiling} and a subagent's "
+          f"transcript was written in the last 10 seconds. Over it, one runs when the subagent's transcript "
+          f"was written last and its context is at or over {ceiling} too, while the main session's transcript "
+          f"has been still for 5 seconds.")
     over = _panes_over(ceiling)
     if not over:
         print(f"Panes at or over {ceiling}: none")
@@ -408,11 +410,12 @@ Window markers (daemon running, inside tmux): the window option @cc_state is
 
 Big window: /cc:bigwindow N writes CLAUDE_CODE_AUTO_COMPACT_WINDOW into
   ~/.claude/settings.json, and running sessions pick it up too. A subagent's
-  compaction runs natively while its main session is under min(0.85 x N, N - 60000),
-  or when the subagent's transcript was written last and its context is at or over
-  that, while the main session's transcript has been still for 5 seconds; with it
-  off, the plugin blocks those as well. While it's set, Claude Code's own
-  /autocompact can't change the window.
+  compaction runs natively while its main session is under min(0.85 x N, N - 60000)
+  and a subagent's transcript was written in the last 10 seconds, or when the
+  subagent's transcript was written last and its context is at or over that, while
+  the main session's transcript has been still for 5 seconds; with it off, the
+  plugin blocks those as well. While it's set, Claude Code's own /autocompact can't
+  change the window.
 
 Mutex per window (last command wins): /cc:begin clears head_pct; /cc:begin-pct clears head_tokens.
   Mixing modes ACROSS windows is fine (e.g. head_tokens=20000 + tail_pct=15).
