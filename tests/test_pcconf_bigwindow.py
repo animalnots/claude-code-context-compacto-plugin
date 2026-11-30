@@ -160,12 +160,23 @@ def test_the_printed_cutoff_is_where_the_hook_stops_passing_subagents(env, setti
         "role": "assistant", "content": [{"type": "text", "text": "hi"}],
         "usage": {"input_tokens": parent, "cache_creation_input_tokens": 0,
                   "cache_read_input_tokens": 0, "output_tokens": 1}}}) + "\n")
+    subagent = tmp_path / "t" / "subagents" / "agent-a1.jsonl"
+    subagent.parent.mkdir(parents=True)
+    subagent.write_text(json.dumps({"type": "user", "uuid": "s1", "isSidechain": True}) + "\n")
     env.update({VAR: "600000", "CLAUDE_PROJECT_DIR": str(tmp_path / "proj")})
     r = run_hook("precompact.py", {"hook_event_name": "PreCompact", "session_id": S1, "prompt_id": P1,
                                    "transcript_path": str(transcript), "trigger": "auto",
                                    "custom_instructions": None}, env)
     assert r.returncode == 0, r.stderr
     assert (r.stdout.strip() == "") is passes
+
+
+def test_a_setting_saved_over_a_crlf_conf_writes_plain_line_ends(env):
+    conf = pathlib.Path(env["HOME"]) / ".claude" / "precompact.conf"
+    conf.write_bytes(b"auto_compact_at=265000\r\nauto_resume=1\r\n")
+    r = run_hook("pcconf.py", "", env, ["begin", "25000"])
+    assert r.returncode == 0, r.stderr
+    assert conf.read_bytes() == b"auto_compact_at=265000\nauto_resume=1\nhead_tokens=25000\n"
 
 
 def test_names_each_pane_and_skips_panes_that_are_gone(env, settings):

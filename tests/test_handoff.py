@@ -275,9 +275,15 @@ def test_the_reminder_comes_once_a_turn_and_again_each_50k_tokens(env):
     assert reminder(run_hook("handoff.py", tool_call(prompt=P2), env))
 
 
-def test_force_handoff_at_sets_the_point(env):
-    served(env, 500000, conf="force_handoff_at=500000\n")
+@pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["LF", "CRLF"])
+def test_force_handoff_at_sets_the_point(env, eol):
+    served(env, 500000, conf=f"force_handoff_at=500000{eol}")
     assert "500k" in reminder(run_hook("handoff.py", tool_call(), env))
+
+
+def test_a_conf_saved_with_crlf_line_ends_keeps_threshold_compaction_on(env):
+    served(env, 812345, conf="auto_compact_at=265000\r\nauto_resume=1\r\n")
+    assert "800k" in reminder(run_hook("handoff.py", tool_call(), env))
 
 
 def test_no_reminder_once_the_handoff_runs_in_this_turn(env):

@@ -247,12 +247,45 @@ def test_without_subagent_transcripts_the_main_session_compacts_as_before(big):
     assert PASSED in big.decide()
 
 
-def test_a_main_session_under_the_cutoff_still_means_a_subagent(big):
+def test_a_main_session_under_the_cutoff_while_a_subagent_writes_still_means_a_subagent(big):
     big.parent(CUTOFF - 1, age=30)
     big.subagent(CUTOFF + 30000, age=1)
     assert big.decide() is None
     [line] = big.log()
     assert f" decision=pass rule=parent-under-cutoff parent_ctx={CUTOFF - 1} cutoff={CUTOFF} parent_age=" in line
+
+
+@pytest.mark.parametrize("parent_age, subagent_age", [(0, None), (0, 12), (0, 3600), (1800, None)],
+                         ids=["right after a reply", "subagent quiet 12 s", "subagent quiet an hour", "idle"])
+def test_in_a_plain_pane_no_daemon_watches_a_main_session_under_the_cutoff_compacts_natively(big, parent_age,
+                                                                                           subagent_age):
+    big.parent(CUTOFF - 1, age=parent_age)
+    if subagent_age is not None:
+        big.subagent(CUTOFF - 1, age=subagent_age)
+    assert big.decide() is None
+    [line] = big.log()
+    assert f" decision=pass rule=main-under-cutoff parent_ctx={CUTOFF - 1} cutoff={CUTOFF} " in line
+
+
+def test_a_subagent_written_8_s_before_still_compacts_natively_under_the_cutoff(big):
+    big.parent(CUTOFF - 1, age=30)
+    big.subagent(CUTOFF - 1, age=8)
+    assert big.decide() is None
+    assert " decision=pass rule=parent-under-cutoff " in big.log()[0]
+
+
+def test_in_an_equals_window_a_main_session_under_the_cutoff_waits_for_the_handoff(big):
+    big.window("gloss=")
+    big.parent(CUTOFF - 1, age=0)
+    assert "compaction waits for /compact-handoff" in big.decide()
+    assert " decision=refuse rule=handoff " in big.log()[0]
+
+
+def test_in_a_bang_window_a_main_session_under_the_cutoff_is_still_refused(big):
+    big.window("gloss!")
+    big.parent(CUTOFF - 1, age=0)
+    assert "opts this session out of auto-compaction" in big.decide()
+    assert " decision=refuse rule=bang-window " in big.log()[0]
 
 
 def test_a_manual_compaction_always_goes_to_the_main_session(big):
@@ -410,25 +443,43 @@ def test_a_fork_whose_subagent_files_cannot_be_carried_is_still_written(forking,
             "agent-a1b2c3d4e5f6a7b8c.meta.json (Permission denied))") in reason
 
 
-def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_path):
+@pytest.mark.parametrize("parent_ctx, parent_age, subagent_ctx, rule", [
+    (CUTOFF + 15000, 30, CUTOFF + 30000, "subagent-transcript"),
+    (CUTOFF - 1, 30, CUTOFF - 20000, "parent-under-cutoff"),
+    (CUTOFF - 1, 1, CUTOFF + 30000, "parent-under-cutoff"),
+], ids=["over the cutoff", "under it, a small subagent", "under it, a busy main session"])
+def test_a_subagent_write_that_lands_while_the_hook_decides_is_seen(big, tmp_path, parent_ctx, parent_age,
+                                                                   subagent_ctx, rule):
     def subagent_writes():
         with (tmp_path / "t" / "subagents" / "agent-a1b2c3d4e5f6a7b8c.jsonl").open("a") as f:
             f.write(json.dumps({"type": "user", "uuid": "s2", "isSidechain": True}) + "\n")
 
-    big.subagent(CUTOFF + 30000, age=90)   # its last write was before a slow tool call
+    big.parent(parent_ctx, age=parent_age)
+    big.subagent(subagent_ctx, age=90)   # its last write was before a slow tool call
     assert big.decide_racing(subagent_writes) is None
+    assert f" decision=pass rule={rule} " in big.log()[0]
 
 
 LEFT_TO_DAEMON = "the resume daemon compacts this pane once the turn ends"
 
 
-@pytest.mark.parametrize("conf", ["auto_resume=1\n", "auto_compact_at=265000\nauto_resume=1\n"])
+@pytest.mark.parametrize("conf", ["auto_resume=1\n", "auto_compact_at=265000\nauto_resume=1\n",
+                                  "auto_compact_at=265000\r\nauto_resume=1\r\n"])
 def test_in_a_pane_the_daemon_watches_auto_compaction_waits_for_its_idle_prompt(big, tmp_path, conf):
     big.served(conf=conf)
     assert LEFT_TO_DAEMON in big.decide()
     assert big.want() == "55000\n"
     [line] = big.log()
     assert f" decision=refuse rule=daemon parent_ctx={CUTOFF + 15000} cutoff={CUTOFF} parent_age=" in line
+    assert not list((tmp_path / "proj" / ".claude" / "summaries").iterdir())
+
+
+def test_in_a_pane_the_daemon_watches_a_main_session_under_the_cutoff_waits_for_its_idle_prompt(big, tmp_path):
+    big.served()
+    big.parent(CUTOFF - 1, age=0)
+    assert LEFT_TO_DAEMON in big.decide()
+    assert big.want() == "55000\n"
+    assert f" decision=refuse rule=daemon parent_ctx={CUTOFF - 1} cutoff={CUTOFF} " in big.log()[0]
     assert not list((tmp_path / "proj" / ".claude" / "summaries").iterdir())
 
 
@@ -443,7 +494,6 @@ def test_without_a_window_size_a_watched_pane_still_waits_for_the_daemon(hook):
     dict(conf="auto_compact_at=0\nauto_resume=1\n"),   # threshold compaction off
     dict(conf="auto_compact_at=300k\nauto_resume=1\n"),
     dict(conf="auto_compact_at=265000 \nauto_resume=1\n"),       # the daemon reads that as no number: off
-    dict(conf="auto_compact_at=265000\r\nauto_resume=1\r\n"),
     dict(conf=""),                                     # auto-resume off
     dict(ctx=None),                                    # the pane doesn't export its size
     dict(ctx="n/a"),
