@@ -115,16 +115,27 @@ def hook(env, tmp_path, tmux):
             p = signals / "compactions.log"
             return p.read_text().splitlines() if p.exists() else []
 
-        def served(self, ctx=55000, msgs=None, heartbeat_age=0, conf="auto_resume=1\n"):
-            """The resume daemon watches this pane: it runs, auto-resume is on and the pane exports its size."""
+        def on_server(self, tmux, tag):
+            """The session runs on another tmux server, $TMUX being tmux, so its signal files carry tag."""
+            env["TMUX"] = tmux
+            self.tag, self.key = tag, f"{tag}_{key}"
+
+        tag, key = "", pane.lstrip("%")
+
+        def served(self, ctx=55000, msgs=None, heartbeat_age=0, conf="auto_resume=1\n", daemon_server=None):
+            """The resume daemon watches this pane: it runs, auto-resume is on and the pane exports its size.
+            daemon_server is the tmux server the daemon's lock names, as a daemon on any but the default one writes it."""
             (pathlib.Path(env["HOME"]) / ".claude" / "precompact.conf").write_text(conf)
             if ctx is not None:
-                (signals / f"{key}.ctx").write_text(f"{pane}\t{ctx}\t{ctx if msgs is None else msgs}\n")
+                (signals / f"{self.key}.ctx").write_text(f"{pane}\t{ctx}\t{ctx if msgs is None else msgs}"
+                                                         + (f"\t{self.tag}" if self.tag else "") + "\n")
             if heartbeat_age is not None:
                 aged(signals / ".daemon.lock" / "heartbeat", "", heartbeat_age)
+                if daemon_server:
+                    (signals / ".daemon.lock" / "server").write_text(daemon_server + "\n")
 
         def want(self):
-            p = signals / f"{key}.compactwant"
+            p = signals / f"{self.key}.compactwant"
             return p.read_text() if p.exists() else None
     return Hook()
 
@@ -422,6 +433,29 @@ def test_a_fork_ends_the_handoff_owed_by_a_slim_copy_in_the_pane(forking, env):
     assert not slim.exists()
 
 
+@pytest.mark.parametrize("server,tag", [(None, ""), ("/private/tmp/tmux-501/test,4321,0", "tmux-test"),
+                                      ("/some/path,4321,0", "tmux-path"), ("/tmp/psmux-4242/default,4242,0", "4242")],
+                         ids=["the default server", "-L test", "-S /some/path", "psmux"])
+def test_a_fork_arms_its_resume_under_the_panes_key_with_any_server_but_the_default_in_the_line(forking, env, server,
+                                                                                                tag):
+    if server:
+        env["TMUX"] = server
+    env["PRECOMPACT_AUTO_RESUME"] = "1"
+    key = f"{tag}_{forking.key}" if tag else forking.key
+    fork = re.search(r"/resume (\S+)", forking.decide("manual")).group(1)
+    signals = pathlib.Path(env["COMPACTO_SIGNAL_DIR"])
+    assert [p.name for p in signals.glob("*.resume")] == [f"{key}.resume"]
+    assert (signals / f"{key}.resume").read_text() == f"{forking.pane_id}\t{fork}" + (f"\t{tag}" if tag else "") + "\n"
+    pane = f"{forking.pane_id}@{tag}" if tag.startswith("tmux-") else forking.pane_id
+    assert f" trigger=manual pane={pane} msgs=" in forking.log()[-1]
+
+
+def test_a_compaction_outside_a_pane_is_logged_with_no_pane_whatever_tmux_server_is_named(forking, env):
+    env.update(TMUX="/private/tmp/tmux-501/test,4321,0", TMUX_PANE="")
+    forking.decide("manual")
+    assert " trigger=manual pane=- msgs=" in forking.log()[-1]
+
+
 def test_a_blocked_compaction_leaves_the_slim_copy_owed(hook, env):
     slim = pathlib.Path(env["COMPACTO_SIGNAL_DIR"]) / f"{hook.pane_id.lstrip('%')}.slim"
     slim.write_text("s-source\ts-copy\n")
@@ -528,6 +562,21 @@ def test_a_subagent_still_compacts_natively_in_a_watched_pane(big):
     big.subagent(CUTOFF + 30000, age=1)
     assert big.decide() is None
     assert big.want() is None
+
+
+@pytest.mark.parametrize("session,daemon,left", [
+    (None, None, True), (None, "tmux-test", False),
+    (("/private/tmp/tmux-501/test,4321,0", "tmux-test"), None, False),
+    (("/private/tmp/tmux-501/test,4321,0", "tmux-test"), "tmux-test", True),
+    (("/tmp/psmux-4242/default,4242,0", "4242"), None, True),
+], ids=["both on the default server", "the daemon on another server", "the session on another server",
+        "both on that other server", "psmux"])
+def test_a_compaction_is_left_only_to_a_daemon_that_drives_the_sessions_tmux_server(big, session, daemon, left):
+    if session:
+        big.on_server(*session)
+    big.served(daemon_server=daemon)
+    assert (LEFT_TO_DAEMON in big.decide()) is left
+    assert big.want() == ("55000\n" if left else None)
 
 
 def test_when_the_daemon_cannot_be_told_the_hook_forks_as_before(big, env):

@@ -2,6 +2,7 @@ import importlib
 import json
 import os
 import pathlib
+import subprocess
 import time
 
 import pytest
@@ -170,6 +171,43 @@ def test_psmux_pane_key_carries_the_server_pid(env):
     assert read_fields(env, "4242_7")[0] == "running"
 
 
+SERVERS = {"no tmux server": (None, "7"), "the default server": ("/private/tmp/tmux-501/default,4321,0", "7"),
+           "-L test": ("/private/tmp/tmux-501/test,4321,0", "tmux-test_7"),
+           "-S /some/path": ("/some/path,4321,0", "tmux-path_7"), "psmux": ("/tmp/psmux-4242/default,4242,0", "4242_7")}
+TMUX_SERVERS = {k: v for k, v in SERVERS.items() if k != "psmux"}
+
+
+@pytest.mark.parametrize("tmux,key", SERVERS.values(), ids=SERVERS.keys())
+def test_a_pane_key_names_the_panes_server_unless_it_is_the_default_tmux_server(env, tmp_path, tmux, key):
+    if tmux:
+        env["TMUX"] = tmux
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text("")
+    run_hook("handoff.py", dict(expansion(), transcript_path=str(transcript)), env)
+    run_hook("handoff.py", stop(transcript=transcript), env)
+    assert sorted(f.name for f in signals(env).iterdir()) == [f"{key}.handoff", f"{key}.hooked", f"{key}.transcript"]
+
+
+def readme_statusline_export():
+    text = (pathlib.Path(__file__).resolve().parents[1] / "plugins" / "context-compacto" / "README.md").read_text()
+    start = text.index("```bash\n# --- context-compacto: export live context size") + len("```bash\n")
+    return text[start:text.index("```", start)]
+
+
+@pytest.mark.parametrize("tmux,key", TMUX_SERVERS.values(), ids=TMUX_SERVERS.keys())
+def test_the_readme_statusline_export_writes_the_size_under_the_key_the_hooks_use(env, tmux, key):
+    if tmux:
+        env["TMUX"] = tmux
+    env["COMPACTO_SIGNAL_DIR"] = str(pathlib.Path(env["HOME"]) / ".claude" / "compacto-signals")
+    r = subprocess.run(["bash", "-c", readme_statusline_export()], env=dict(env, CTX="812345", MSG="700000"),
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and not r.stderr, r.stderr
+    run_hook("handoff.py", expansion(), env)
+    assert sorted(f.name for f in signals(env).iterdir()) == [f"{key}.ctx", f"{key}.handoff"]
+    server = key.rpartition("_")[0]
+    assert (signals(env) / f"{key}.ctx").read_text() == "%7\t812345\t700000" + (f"\t{server}" if server else "") + "\n"
+
+
 @pytest.mark.parametrize("raw", ["", "not json", "[]", '{"hook_event_name": "Stop"}',
                                  '{"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Skill", "tool_input": []}'])
 def test_malformed_input_never_fails_the_hook(env, raw):
@@ -230,16 +268,21 @@ def test_outside_tmux_a_handoff_start_records_no_transcript(env):
     assert not list(signals(env).glob("*.transcript"))
 
 
-def served(env, ctx, msgs=None, beat_age=0, conf=None):
-    """A pane the resume daemon watches: it exports ctx, and the daemon's heartbeat is beat_age seconds old."""
+def served(env, ctx, msgs=None, beat_age=0, conf=None, key="7", daemon_server=None):
+    """A pane the resume daemon watches: it exports ctx, and the daemon's heartbeat is beat_age seconds old.
+    daemon_server is the tmux server the daemon's lock names, as a daemon on any but the default server writes it."""
     sig = signals(env)
     sig.mkdir(parents=True, exist_ok=True)
-    (sig / "7.ctx").write_text(f"%7\t{ctx}\t{ctx if msgs is None else msgs}\n")
+    server = key.rpartition("_")[0]
+    (sig / f"{key}.ctx").write_text(f"%7\t{ctx}\t{ctx if msgs is None else msgs}" + (f"\t{server}" if server else "")
+                                    + "\n")
     if beat_age is not None:
         beat = sig / ".daemon.lock" / "heartbeat"
         beat.parent.mkdir(exist_ok=True)
         beat.write_text("")
         os.utime(beat, (time.time() - beat_age, time.time() - beat_age))
+        if daemon_server:
+            (beat.parent / "server").write_text(daemon_server + "\n")
     if conf is not None:
         (pathlib.Path(env["HOME"]) / ".claude" / "precompact.conf").write_text(conf)
 
@@ -336,9 +379,11 @@ def test_each_reminder_goes_to_the_daemons_log(env):
 
 @pytest.mark.parametrize("why,said", [("no prompt id", "no prompt_id"),
                                       ("a dead daemon", "the resume daemon's heartbeat is stale"),
+                                      ("a daemon on another tmux server", "the resume daemon drives another tmux server"),
                                       ("a handoff that never started", "its handoff never started")])
 def test_a_turn_past_force_handoff_at_told_nothing_says_why_once(env, why, said):
-    served(env, 900000, beat_age=120 if why == "a dead daemon" else 0)
+    served(env, 900000, beat_age=120 if why == "a dead daemon" else 0,
+           daemon_server="tmux-test" if why == "a daemon on another tmux server" else None)
     if why == "a handoff that never started":
         (signals(env) / "7.nohandoff").write_text(S1 + "\n")
     call = tool_call()
@@ -347,6 +392,17 @@ def test_a_turn_past_force_handoff_at_told_nothing_says_why_once(env, why, said)
     for _ in range(2):
         assert reminder(run_hook("handoff.py", call, env)) is None
     assert events(env).count(f"remind-skipped %7 ctx=900000 ({said})") == 1, events(env)
+
+
+def test_a_pane_on_another_tmux_server_is_reminded_only_by_a_daemon_that_drives_that_server(env):
+    env["TMUX"] = "/private/tmp/tmux-501/test,4321,0"
+    served(env, 900000, key="tmux-test_7")
+    assert reminder(run_hook("handoff.py", tool_call(), env)) is None
+    served(env, 900000, key="tmux-test_7", daemon_server="tmux-test")
+    assert reminder(run_hook("handoff.py", tool_call(), env))
+    assert [ln[20:] for ln in events(env).splitlines()] == [
+        "remind-skipped %7@tmux-test ctx=900000 (the resume daemon drives another tmux server)",
+        "remind-sent %7@tmux-test ctx=900000"]
 
 
 @pytest.mark.parametrize("why", ["under force_handoff_at", "reminded already", "the handoff's own turn", "a subagent"])

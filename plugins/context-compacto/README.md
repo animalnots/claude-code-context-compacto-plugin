@@ -152,7 +152,7 @@ Automates that one keystroke. When armed, after every compaction a small daemon 
 
 **Requires tmux.** The hook only arms a resume when it runs inside a tmux pane, because the daemon drives the resume by sending keystrokes to that pane. Outside tmux, `auto_resume=on` is inert and the block message is your manual fallback.
 
-**How it stays parallel-safe.** On each compaction the hook drops a signal file at `~/.claude/compacto-signals/<pane>.resume` containing `<tmux-pane-id>\t<fork-id>`. The key is `$TMUX_PANE`, which is globally unique on the tmux server, so N sessions compacting at once each get their own signal and the daemon resumes each fork into *its own* window — session A never lands in session B's chat. One daemon serves every pane.
+**How it stays parallel-safe.** On each compaction the hook drops a signal file at `~/.claude/compacto-signals/<pane>.resume` containing `<tmux-pane-id>\t<fork-id>`. The key is `$TMUX_PANE`, which is globally unique on the tmux server, so N sessions compacting at once each get their own signal and the daemon resumes each fork into *its own* window — session A never lands in session B's chat. Every tmux server numbers its panes from `%0`, so on any server but the default one (`tmux -L test`, say) the key is `tmux-<socket name>_<n>` and each line ends with that tag. One daemon serves every pane of its server.
 
 ```
 /cc:autoresume on                                             # arm (default off)
@@ -163,7 +163,7 @@ Automates that one keystroke. When armed, after every compaction a small daemon 
 
 > Timing: a compaction returns you to an idle prompt, which is when the daemon types `/resume` — safe. If you manually `/compact` with half a line already typed, the injected `/resume` can interleave with it; v1 doesn't guard that edge. A fork made before the pane's last turn ended (say a prompt you typed during the compaction ran first) is not resumed, because that turn would be lost. With the statusline export and threshold compaction on (see below), the daemon compacts the pane afresh instead; a `=` window hands off afresh first, or, under its threshold, just drops the fork. Without them, or in a window with `!` in its name, it still resumes that fork.
 >
-> Assumes a single default tmux server (pane ids are unique per server). psmux on Windows is handled separately, see [Windows (psmux)](#windows-psmux).
+> One daemon drives one tmux server: the one `tmux` reaches where the daemon starts, or the one `COMPACTO_TMUX` names (e.g. `"tmux -L work"`), and it does nothing until that server is up. A session on any other server keeps its own signal files, which the daemon leaves alone, and its hooks don't count on that daemon. psmux on Windows is handled separately, see [Windows (psmux)](#windows-psmux).
 
 ## Autonomous loop (auto-compact + continue) — advanced, unattended
 
@@ -177,7 +177,16 @@ if [ -n "${TMUX_PANE:-}" ]; then
     _cc_sig="$HOME/.claude/compacto-signals"
     if mkdir -p "$_cc_sig" 2>/dev/null; then
         _cc_key="${TMUX_PANE//[^a-zA-Z0-9]/}"
-        printf '%s\t%s\t%s\n' "$TMUX_PANE" "$CTX" "$MSG" > "$_cc_sig/${_cc_key}.ctx.tmp" 2>/dev/null \
+        _cc_line="$(printf '%s\t%s\t%s' "$TMUX_PANE" "$CTX" "$MSG")"
+        # Every tmux server numbers its panes from %0, so any but the default one adds its socket's name.
+        _cc_sock="${TMUX:-}"; _cc_sock="${_cc_sock%%,*}"
+        case "$_cc_sock" in *psmux-[0-9]*) _cc_sock="" ;; esac
+        _cc_sock="${_cc_sock##*/}"
+        if [ -n "$_cc_sock" ] && [ "$_cc_sock" != default ]; then
+            _cc_tag="tmux-$(printf '%s' "$_cc_sock" | LC_ALL=C tr -cd 'a-zA-Z0-9')"
+            _cc_key="${_cc_tag}_${_cc_key}"; _cc_line="$(printf '%s\t%s' "$_cc_line" "$_cc_tag")"
+        fi
+        printf '%s\n' "$_cc_line" > "$_cc_sig/${_cc_key}.ctx.tmp" 2>/dev/null \
             && mv -f "$_cc_sig/${_cc_key}.ctx.tmp" "$_cc_sig/${_cc_key}.ctx" 2>/dev/null
     fi
 fi

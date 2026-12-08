@@ -3,10 +3,13 @@ import json
 import os
 import pathlib
 import pty
+import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -23,8 +26,12 @@ THRESH = 265000          # auto_compact_at; a "=" window hands off at min(600000
 
 
 class Rig:
-    def __init__(self, tmp_path):
-        self.tmux = ["tmux", "-L", f"cct-d-{os.getpid()}-{uuid.uuid4().hex[:6]}"]
+    def __init__(self, tmp_path, server="default"):
+        # tmux refuses a socket path much over 100 bytes, and pytest's tmp_path can be longer. A socket named
+        # "default" is the default server to the plugin; another name gives the panes' signal files that tag.
+        self.sockets = tempfile.mkdtemp(prefix="cct-", dir="/tmp")
+        self.tmux = ["tmux", "-S", f"{self.sockets}/{server}"]
+        self.tag = "" if server == "default" else f"tmux-{server}"
         self.home, self.signals = tmp_path / "home", tmp_path / "signals"
         (self.home / ".claude").mkdir(parents=True)
         self.signals.mkdir()
@@ -180,7 +187,8 @@ class Rig:
         return self.typed()
 
     def signal(self, suffix):
-        return self.signals / f"{self.target.lstrip('%')}.{suffix}"
+        n = self.target.lstrip("%")
+        return self.signals / f"{self.tag}_{n}.{suffix}" if self.tag else self.signals / f"{n}.{suffix}"
 
     def want(self, size):
         """A compaction left to the daemon at this size, as the hook leaves Claude Code's own one."""
@@ -203,7 +211,7 @@ class Rig:
     def fork(self, fork, age=0):
         """The hook's /resume signal for a fork written age seconds ago."""
         p = self.signal("resume")
-        p.write_text(f"{self.target}\t{fork}\n")
+        p.write_text(f"{self.target}\t{fork}" + (f"\t{self.tag}" if self.tag else "") + "\n")
         os.utime(p, (time.time() - age, time.time() - age))
 
     def stop(self):
@@ -213,11 +221,12 @@ class Rig:
         subprocess.run(self.tmux + ["kill-server"], capture_output=True)
         for client in self.clients:
             client.wait(timeout=10)
+        shutil.rmtree(self.sockets, ignore_errors=True)
 
 
 @pytest.fixture
-def rig(tmp_path):
-    r = Rig(tmp_path)
+def rig(tmp_path, request):
+    r = Rig(tmp_path, getattr(request, "param", "default"))
     yield r
     r.stop()
     assert not [e for e in r.events() if e.startswith("TYPED_WHILE_BUSY")], r.events()
@@ -564,6 +573,60 @@ def test_the_daemon_keeps_a_heartbeat_only_while_it_runs(rig):
     rig.daemon.terminate()
     rig.daemon.wait(timeout=10)
     assert not beat.exists()
+
+
+def test_a_daemon_started_before_its_tmux_server_waits_for_it_and_leaves_the_default_servers_files_alone(rig):
+    later = rig.tmux[:2] + [f"{rig.sockets}/later"]
+    rig.env["COMPACTO_TMUX"] = " ".join(later)
+    theirs = {"0.ctx": "%0\t300000\t300000\n", "0.hooked": "s-default\n", "0.transcript": "s-default\t/t.jsonl\n"}
+    for name, line in theirs.items():
+        (rig.signals / name).write_text(line)
+    lock = rig.signals / ".daemon.lock"
+    rig.start_daemon()
+    time.sleep(2)
+    assert not (lock / "heartbeat").exists() and not (lock / "server").exists()
+    subprocess.run(later + ["new-session", "-d", "-s", "t", "cat"], env=rig.env, check=True)
+    try:
+        end = time.time() + 10
+        while not (lock / "server").exists() and time.time() < end:
+            time.sleep(0.1)
+        assert (lock / "server").read_text() == "tmux-later\n"
+        time.sleep(1.5)
+        assert (lock / "heartbeat").exists()
+        assert {name: (rig.signals / name).read_text() for name in theirs} == theirs
+    finally:
+        subprocess.run(later + ["kill-server"], capture_output=True)
+
+
+@pytest.mark.parametrize("rig", ["other"], indirect=True)
+def test_a_daemon_on_another_tmux_server_compacts_and_resumes_its_pane_under_that_servers_names(rig):
+    rig.start("gloss", 300000)
+    typed = rig.wait_typed(2)
+    assert typed[0] == "/compact" and typed[1].startswith("/resume ")
+    rig.wait_log(f"resume-confirmed {rig.target}@tmux-other ")
+    assert (rig.signals / ".daemon.lock" / "server").read_text() == "tmux-other\n"
+    assert not [p.name for p in rig.signals.iterdir() if p.name[0].isdigit()]
+    log = rig.daemon_log()
+    assert f"resume-sent {rig.target}@tmux-other {typed[1][len('/resume '):]}\n" in log
+    assert not re.search(r"^\S+ \S+ \S+ %\d+( |$)", log, re.M), log
+
+
+@pytest.mark.parametrize("rig,theirs", [("default", "tmux-x"), ("other", "")], indirect=["rig"],
+                         ids=["the daemon on the default server", "the daemon on another server"])
+def test_a_daemon_leaves_the_signals_of_another_tmux_servers_panes_alone(rig, theirs):
+    rig.start("gloss", 100000, daemon=False)
+    time.sleep(1.1)
+    rig.fork("own-fork")
+    n, key, end = rig.target.lstrip("%"), f"{theirs}_" if theirs else "", f"\t{theirs}\n" if theirs else "\n"
+    foreign = {f"{key}{n}.ctx": f"{rig.target}\t300000\t300000{end}",
+               f"{key}{n}.resume": f"{rig.target}\tforeign-fork{end}", f"{key}9.ctx": f"%9\t1000\t1000{end}"}
+    for name, line in foreign.items():
+        (rig.signals / name).write_text(line)
+    rig.start_daemon()
+    rig.wait_for("TYPED /resume own-fork")
+    time.sleep(3)
+    assert rig.typed() == ["/resume own-fork"]
+    assert {name: (rig.signals / name).read_text() for name in foreign} == foreign
 
 
 def test_in_an_equals_window_a_fork_from_before_a_handoff_is_compacted_afresh_after_it(rig):

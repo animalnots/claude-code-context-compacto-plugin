@@ -17,6 +17,8 @@ import time
 import uuid
 
 HOOKS = pathlib.Path(__file__).resolve().parents[1] / "plugins" / "context-compacto" / "hooks"
+sys.path.insert(0, str(HOOKS))
+import handoff  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--log", required=True)
@@ -73,7 +75,8 @@ ap.add_argument("--stale-dialog", action="store_true", help="a dialog left from 
 args = ap.parse_args()
 
 pane = os.environ["TMUX_PANE"]
-key = "".join(c for c in pane if c.isalnum())
+key, server = handoff.pane_key(), handoff.server_tag()
+line_end = f"\t{server}\n" if server else "\n"
 signals = pathlib.Path(os.environ["COMPACTO_SIGNAL_DIR"])
 session = args.session or str(uuid.uuid4())
 msgs = args.msgs
@@ -124,7 +127,7 @@ def render(busy):
                      + "\n" + box)
     sys.stdout.flush()
     if not args.no_ctx:
-        (signals / f"{key}.ctx").write_text(f"{pane}\t{ctx}\t{msgs}\n")
+        (signals / f"{key}.ctx").write_text(f"{pane}\t{ctx}\t{msgs}{line_end}")
 
 
 def hook(script, payload):
@@ -303,7 +306,7 @@ def compact():
     reason = precompact("manual")
     if "transcript too short" in reason:
         fork = str(uuid.uuid4())
-        (signals / f"{key}.resume").write_text(f"{pane}\t{fork}\n")
+        (signals / f"{key}.resume").write_text(f"{pane}\t{fork}{line_end}")
         log(f"COMPACTED {fork}")
     else:
         log(f"COMPACT_BLOCKED {reason}")

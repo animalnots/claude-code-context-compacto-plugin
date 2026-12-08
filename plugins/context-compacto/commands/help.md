@@ -35,7 +35,7 @@ Other (the middle is summarized by a model picked automatically from its size):
 
 Auto-resume needs: /cc:autoresume on + running inside tmux + compacto-resume-daemon.sh running once.
   Off or daemon not running -> nothing auto-resumes; the block message's /resume line is the manual fallback.
-  Keyed on $TMUX_PANE, so parallel sessions each resume their own window.
+  Keyed on the tmux pane, plus its server off the default one, so parallel sessions each resume their own window.
 
 Autonomous loop (UNATTENDED, no cap): /cc:autocompact N + /cc:continue MSG make a pane compact at N
   tokens, auto-resume, then auto-send MSG -- looping with no human in it until you stop the daemon
