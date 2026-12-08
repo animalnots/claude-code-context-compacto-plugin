@@ -75,9 +75,9 @@ Config file (~/.claude/precompact.conf):
 Auto-resume (opt-in): when auto_resume is on AND the hook runs inside tmux, it
 also drops a per-pane signal file at ~/.claude/compacto-signals/<pane>.resume so
 the companion compacto-resume-daemon.sh can type `/resume <new-sid>` into this
-exact pane. Keyed on $TMUX_PANE, so parallel sessions never cross-resume. Off by
-default and inert unless the daemon is running; the block message is always the
-manual fallback.
+exact pane. Keyed on the pane, and on its server unless that is the default tmux
+server, so parallel sessions never cross-resume. Off by default and inert unless
+the daemon is running; the block message is always the manual fallback.
 
 Env vars (all optional, override config file):
   PRECOMPACT_HEAD_TOKENS, PRECOMPACT_TAIL_TOKENS,
@@ -94,7 +94,6 @@ import json
 import math
 import os
 import pathlib
-import re
 import shlex
 import shutil
 import subprocess
@@ -162,14 +161,10 @@ def _truthy(v):
 
 
 # Auto-resume (opt-in). When on AND we're inside a tmux pane, section 9b drops a
-# per-pane signal the resume daemon watches. Keyed on $TMUX_PANE so N parallel
-# sessions each resume their own window and never cross-wire.
+# per-pane signal the resume daemon watches. Keyed on the pane (handoff.pane_key) so N
+# parallel sessions each resume their own window and never cross-wire.
 AUTO_RESUME = _truthy(os.environ.get("PRECOMPACT_AUTO_RESUME"))
 TMUX_PANE = os.environ.get("TMUX_PANE", "")
-# psmux (Windows tmux) runs a server per session and numbers panes per server, so "%1" repeats
-# across sessions. There the server pid from $TMUX qualifies the signal's key and rides in it.
-_psmux = re.search(r"psmux-(\d+)", os.environ.get("TMUX", "").split(",")[0])
-PSMUX_SERVER = _psmux.group(1) if _psmux else ""
 # Same env var the daemon reads, so one export aims both sides at one directory.
 # Needed when the hook's Python and the daemon's shell disagree about home —
 # e.g. Windows Python's C:\Users\x vs a POSIX shell's /home/x.
@@ -316,16 +311,16 @@ def _window_name():
 
 
 def _pane_key():
-    key = "".join(c for c in TMUX_PANE if c.isalnum()) or "pane"
-    return f"{PSMUX_SERVER}_{key}" if PSMUX_SERVER else key
+    key = handoff.pane_key() if handoff else "".join(c for c in TMUX_PANE if c.isalnum())
+    return key or "pane"
 
 
 def _size_if_daemon_compacts_at_idle():
     """This pane's exported context size when the resume daemon will /compact it at its next idle prompt, else
-    None. That takes a running daemon, auto-resume on, threshold compaction not off, and the pane's size export,
-    since the daemon only watches panes that export their size."""
+    None. That takes a running daemon that drives this pane's tmux server, auto-resume on, threshold compaction
+    not off, and the pane's size export, since the daemon only watches panes that export their size."""
     if not (AUTO_RESUME and TMUX_PANE and handoff is not None and handoff.daemon_threshold_on()
-            and handoff.daemon_alive()):
+            and handoff.daemon_alive() and handoff.daemon_drives_this_server()):
         return None
     sizes = handoff.pane_sizes(_pane_key())
     # A size of 0 is a session that hasn't reported its size yet.
@@ -339,7 +334,7 @@ def _ledger(fields):
         SIGNAL_DIR.mkdir(parents=True, exist_ok=True)
         with (SIGNAL_DIR / "compactions.log").open("a", encoding="utf-8") as lf:
             lf.write(f"{datetime.datetime.now():%F %T} session={session_id} trigger={trigger} "
-                     f"pane={TMUX_PANE or '-'} {fields}\n")
+                     f"pane={(handoff.pane_label() if handoff else TMUX_PANE) or '-'} {fields}\n")
     except Exception:
         pass
 
@@ -761,10 +756,11 @@ if fork_id and AUTO_RESUME:
             pane_key = _pane_key()
             sig = SIGNAL_DIR / f"{pane_key}.resume"
             tmp = SIGNAL_DIR / f"{pane_key}.resume.tmp"
-            # Line is  <exact-pane-id>\t<fork-id>[\t<psmux-server-pid>]  — the daemon targets the
+            # Line is  <exact-pane-id>\t<fork-id>[\t<server>]  — the daemon targets the
             # pane verbatim and never has to reconstruct it from the filename. Bytes, because
             # text mode on Windows would end the line with CRLF.
-            line = f"{TMUX_PANE}\t{fork_id}" + (f"\t{PSMUX_SERVER}" if PSMUX_SERVER else "") + "\n"
+            server = handoff.server_tag() if handoff else ""
+            line = f"{TMUX_PANE}\t{fork_id}" + (f"\t{server}" if server else "") + "\n"
             tmp.write_bytes(line.encode("utf-8"))
             os.replace(tmp, sig)
             autoresume_note = f"Auto-resume armed for tmux pane {TMUX_PANE} (needs compacto-resume-daemon.sh running)."

@@ -8,7 +8,7 @@
 #   1. RESUME (always): when the precompact hook forks a session it drops
 #      ~/.claude/compacto-signals/<panekey>.resume = "<pane-id>\t<fork-id>".
 #      This types `/resume <fork-id>` into that exact pane — the keystroke you'd
-#      type by hand. Keyed on $TMUX_PANE, so N parallel sessions never cross-wire.
+#      type by hand. Keyed on the pane, so N parallel sessions never cross-wire.
 #      A fork written before the pane's last turn ended would lose that turn, so where
 #      behavior 2 can compact the pane afresh it does that instead of the /resume; in a
 #      "=" window that starts with a fresh handoff.
@@ -79,8 +79,10 @@
 #   COMPACTO_FORCE_STOP_TRIES  Escs before a stop is given up (default 5)
 #   COMPACTO_PYTHON          Python for hooks/slim_fork.py (default: python, else python3, on PATH)
 #
-# Assumes a single tmux server; pane ids are unique per server. psmux (Windows) runs a server per
-# session instead, so there panes are addressed through their session (see pane_target).
+# Drives the one tmux server its tmux command reaches, and only that server's signals (see ask_server). Every server
+# numbers its panes from %0, so off the default server a pane's files are keyed "tmux-<socket name>_<n>", their lines
+# carry that tag, and events.log names the pane "%<n>@tmux-<socket name>". psmux (Windows) runs a server per session
+# instead, so there panes are addressed through their session (see pane_target).
 set -u
 
 # Git Bash rewrites arguments that look like POSIX paths when it starts a Windows program, so
@@ -167,6 +169,19 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 echo $$ > "$LOCK/pid"
 trap 'clear_markers; rm -rf "$LOCK"; echo "compacto-resume-daemon: stopped."; exit 0' INT TERM
+
+# This server's pane tag, the one handoff.py's server_tag gives, asked of the server the tmux command reaches and
+# written to $LOCK/server for the hooks. Until the server answers this does nothing, heartbeat included: it can't
+# tell its panes' files from another server's yet, and every pane would look closed to it.
+SERVER_TAG=""; SERVER_KNOWN="$ON_PSMUX"
+ask_server() {
+    local sock
+    sock="$($TMUX_CMD display-message -p '#{socket_path}' 2>/dev/null)" || return 0
+    SERVER_KNOWN=1; sock="${sock##*/}"
+    [ -n "$sock" ] && [ "$sock" != default ] || return 0
+    SERVER_TAG="tmux-$(printf '%s' "$sock" | LC_ALL=C tr -cd 'a-zA-Z0-9')"
+    printf '%s\n' "$SERVER_TAG" > "$LOCK/server"
+}
 
 # handoff.py's daemon_conf reads values the same way; change both together.
 conf_get() { [ -f "$CONF" ] && grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' || true; }
@@ -450,7 +465,12 @@ handoff_usable() {
 # two investigations lost the fire history), so every consequential action also appends
 # here. Reconcile against the executions ledger compactions.log written by precompact.py:
 # a "fire" with no matching execution line = the /compact was eaten or is still queued.
-evlog() { echo "$(date '+%F %T') $*" >> "$SIGNAL_DIR/events.log" 2>/dev/null || true; }
+# Off the default server the pane goes in as "%N@<tag>", so no reader takes it for the default server's %N.
+evlog() {
+    local line="$*" re='^([^ ]+) (%[0-9]+)(.*)$'
+    [ -n "$SERVER_TAG" ] && [[ $line =~ $re ]] && line="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}@$SERVER_TAG${BASH_REMATCH[3]}"
+    echo "$(date '+%F %T') $line" >> "$SIGNAL_DIR/events.log" 2>/dev/null || true
+}
 # GNU stat first: its -f means "file system" and prints a status block before failing on "%m",
 # and that block would land in $m.
 file_mtime() { local m; m=$(stat -c %Y "$1" 2>/dev/null) || m=$(stat -f %m "$1" 2>/dev/null) || m=0; echo "$m"; }
@@ -474,7 +494,7 @@ COMPACT_UNTYPED_AT=()
 # The daemon's own handoff -> /compact -> /resume cycle is housekeeping, not a finished turn,
 # until it types a continue that sets Claude working again.
 compaction_in_flight() {
-    local k="${1//[^a-zA-Z0-9]/}"
+    local k="${SERVER_TAG:+${SERVER_TAG}_}${1//[^a-zA-Z0-9]/}"
     [ "${PANE_CONTINUED[${1#%}]:-0}" = 1 ] && return 1
     [ -e "$SIGNAL_DIR/$k.compacting" ] || [ -e "$SIGNAL_DIR/$k.resume" ] || [ -e "$SIGNAL_DIR/$k.resume.busy" ] || [ -e "$SIGNAL_DIR/$k.resumewant" ] || [ -e "$SIGNAL_DIR/$k.handoffsent" ]
 }
@@ -891,6 +911,8 @@ echo "compacto-resume-daemon: watching $SIGNAL_DIR (poll ${POLL}s, tmux='$TMUX_C
 clear_markers                                       # left behind by a daemon that was SIGKILLed
 
 while true; do
+    [ "$SERVER_KNOWN" = 1 ] || ask_server
+    [ "$SERVER_KNOWN" = 1 ] || { sleep "$POLL"; continue; }
     { : > "$LOCK/heartbeat"; } 2>/dev/null   # precompact.py leaves compactions to this daemon only while it's fresh
     HANDOFF_HELD=()
     THRESH="$(conf_get auto_compact_at)"; [ -n "$THRESH" ] || THRESH=300000   # pcconf.py's AUTO_COMPACT_DEFAULT; off is a stored 0
@@ -909,12 +931,15 @@ while true; do
         LO_THRESH=$(( THRESH < HTHRESH ? THRESH : HTHRESH ))
         for cf in "$SIGNAL_DIR"/*.ctx; do
             [ -e "$cf" ] || continue
-            # 4th field: the psmux server pid (see pane_target). Windows writers may end lines with CRLF.
+            # 4th field: the pane's server, a psmux pid (see pane_target) or a tmux server's tag (see ask_server).
+            # Windows writers may end lines with CRLF.
             IFS=$'\t' read -r cpane cctx cmsg cserver < "$cf"
             cpane="${cpane%$'\r'}"; cctx="${cctx%$'\r'}"; cmsg="${cmsg%$'\r'}"; cserver="${cserver%$'\r'}"
             [ -n "${cpane:-}" ] || continue
+            [ "$ON_PSMUX" = 1 ] || [ "$cserver" = "$SERVER_TAG" ] || continue
             # From the line, not the file name, so it pairs with the hook's .resume however the
-            # statusline named this file: <pane digits>, on psmux <server pid>_<pane digits>.
+            # statusline named this file: <pane digits>, on psmux <server pid>_<pane digits>, on
+            # another tmux server tmux-<socket name>_<pane digits>.
             key="${cserver:+${cserver}_}${cpane//[^a-zA-Z0-9]/}"
             ctgt="$(pane_target "${cpane}" "$cserver")"; rc=$?
             if [ "$rc" = 1 ]; then                  # session closed -> clean up its files
@@ -1078,9 +1103,14 @@ while true; do
     # ---- behavior 1 (+3): resume, then optional continue ------------------
     for f in "$SIGNAL_DIR"/*.resume; do
         [ -e "$f" ] || continue
+        # 3rd field: the pane's server, as in .ctx. Another tmux server's fork is left unclaimed.
+        if [ "$ON_PSMUX" != 1 ]; then
+            pserver=""; { IFS=$'\t' read -r _ _ pserver < "$f"; } 2>/dev/null
+            [ "${pserver%$'\r'}" = "$SERVER_TAG" ] || continue
+        fi
         busy="$f.busy"
         mv "$f" "$busy" 2>/dev/null || continue     # claim atomically
-        # 3rd field: the psmux server pid (see pane_target). The hook on Windows may write CRLF.
+        # The hook on Windows may write CRLF.
         IFS=$'\t' read -r pane fork pserver < "$busy"
         fork="${fork%$'\r'}"; pserver="${pserver%$'\r'}"
         if [ -z "${pane:-}" ] || [ -z "${fork:-}" ]; then
@@ -1159,6 +1189,7 @@ while true; do
         [ -e "$w" ] || continue
         IFS=$'\t' read -r rpane rfork rsince rserver < "$w"
         [ -n "${rpane:-}" ] && [ -n "${rfork:-}" ] || { rm -f "$w"; continue; }
+        [ "$ON_PSMUX" = 1 ] || [ "$rserver" = "$SERVER_TAG" ] || continue
         rkey="${rserver:+${rserver}_}${rpane//[^a-zA-Z0-9]/}"
         if ! is_num "$THRESH" || [ "$THRESH" -le 0 ]; then rm -f "$w"; continue; fi   # can't confirm without a threshold
         rtgt="$(pane_target "${rpane}" "${rserver:-}")"; rc=$?

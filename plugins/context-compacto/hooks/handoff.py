@@ -29,7 +29,8 @@ tokens more. <key>.forcenote holds the last such reminder, "session_id<TAB>promp
 A session whose handoff never started, which the daemon names in <key>.nohandoff, keeps its window's
 own rule and is told nothing. Each reminder goes to the daemon's events.log, and so does, at most every
 SKIP_LOG_SECS, a turn past that size told nothing because its handoff never started, the daemon's
-heartbeat is stale or the call has no prompt_id; <key>.remindskip holds the last such reason and time.
+heartbeat is stale, the daemon drives another tmux server or the call has no prompt_id; <key>.remindskip
+holds the last such reason and time.
 
 Config (~/.claude/precompact.conf): handoff_command=<skill or command> (default compact-handoff),
 force_handoff_at=<context tokens> (default 800000, 0 = off). The hook always exits 0 and prints
@@ -61,16 +62,33 @@ def signal_dir():
                         or pathlib.Path.home() / ".claude" / "compacto-signals")
 
 
-def pane_key():
-    """The daemon's key for this pane, or "" outside tmux.
+def server_tag():
+    """What sets this tmux server's panes apart from another server's, from the socket path in $TMUX: "" for the
+    default server, the server pid on psmux, else "tmux-" and the socket name's letters and digits.
 
-    psmux numbers panes per server, so there the server pid from $TMUX prefixes the key.
+    Every server numbers its panes from %0, so a pane key needs this for any server but the default one.
     """
+    socket = os.environ.get("TMUX", "").split(",")[0]
+    psmux = re.search(r"psmux-(\d+)", socket)
+    if psmux:
+        return psmux.group(1)
+    name = socket.rsplit("/", 1)[-1]
+    return "" if name in ("", "default") else "tmux-" + re.sub(r"[^A-Za-z0-9]", "", name)
+
+
+def pane_key():
+    """The daemon's key for this pane, or "" outside tmux."""
     pane = "".join(c for c in os.environ.get("TMUX_PANE", "") if c.isalnum())
     if not pane:
         return ""
-    psmux = re.search(r"psmux-(\d+)", os.environ.get("TMUX", "").split(",")[0])
-    return f"{psmux.group(1)}_{pane}" if psmux else pane
+    tag = server_tag()
+    return f"{tag}_{pane}" if tag else pane
+
+
+def pane_label():
+    """$TMUX_PANE as the daemon's events.log names it: "%N@tmux-<name>" off the default tmux server."""
+    pane, tag = os.environ.get("TMUX_PANE", ""), server_tag()
+    return f"{pane}@{tag}" if pane and tag.startswith("tmux-") else pane
 
 
 def state_key(session_id):
@@ -133,6 +151,20 @@ def daemon_alive():
     try:
         return time.time() - (signal_dir() / ".daemon.lock" / "heartbeat").stat().st_mtime <= DAEMON_HEARTBEAT_MAX_AGE
     except OSError:
+        return False
+
+
+def daemon_drives_this_server():
+    """Whether the resume daemon drives this session's tmux server. One on any but the default server names it in
+    .daemon.lock/server; on psmux one daemon drives every server."""
+    tag = server_tag()
+    if tag.isdigit():
+        return True
+    try:
+        return (signal_dir() / ".daemon.lock" / "server").read_text(encoding="utf-8").strip() == tag
+    except FileNotFoundError:
+        return tag == ""
+    except (OSError, ValueError):
         return False
 
 
@@ -204,6 +236,7 @@ def force_status(key, session_id):
     if not sizes or sizes[0] < at:
         return None
     why = ("the resume daemon's heartbeat is stale" if not daemon_alive()
+           else "the resume daemon drives another tmux server" if not daemon_drives_this_server()
            else "its handoff never started" if handoff_never_started(key, session_id) else "")
     return sizes[0], at, why
 
@@ -232,7 +265,7 @@ def log_skipped(key, ctx, why):
     except (OSError, ValueError):
         pass
     _write(path, f"{why}\t{now}\n")
-    log_event(f"remind-skipped {os.environ.get('TMUX_PANE', '')} ctx={ctx} ({why})")
+    log_event(f"remind-skipped {pane_label()} ctx={ctx} ({why})")
 
 
 def handoff_reminder(key, session_id, prompt):
@@ -253,7 +286,7 @@ def handoff_reminder(key, session_id, prompt):
     if note and note[:2] == (session_id, prompt) and ctx < note[2] + REMIND_STEP:
         return None
     _write(signal_dir() / f"{key}.forcenote", f"{session_id}\t{prompt}\t{ctx}\n")
-    log_event(f"remind-sent {os.environ.get('TMUX_PANE', '')} ctx={ctx}")
+    log_event(f"remind-sent {pane_label()} ctx={ctx}")
     return (f"context-compacto: this session's context is {ctx // 1000}k tokens, past force_handoff_at "
             f"({at // 1000}k). Finish only the step in progress, then run the {handoff_command()} skill to write "
             "the handoff, and end your turn without starting anything else. The resume daemon compacts the "

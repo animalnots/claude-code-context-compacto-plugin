@@ -195,6 +195,27 @@ def test_names_each_pane_and_skips_panes_that_are_gone(env, settings):
         subprocess.run(cmd + ["kill-server"], capture_output=True)
 
 
+def test_a_pane_of_another_tmux_server_is_shown_with_its_server_and_named_only_from_its_own(env, settings):
+    cmd = ["tmux", "-L", f"cct-bigwindow-{os.getpid()}"]
+    subprocess.run(cmd + ["new-session", "-d", "-s", "t", "-n", "big!"], check=True)
+    try:
+        pane, socket = subprocess.run(cmd + ["display-message", "-p", "-t", "t", "#{pane_id} #{socket_path}"],
+                                      capture_output=True, text=True, check=True).stdout.split()
+        env["COMPACTO_TMUX"] = " ".join(cmd)
+        signals = pathlib.Path(env["COMPACTO_SIGNAL_DIR"])
+        ctx(env, pane.lstrip("%"), 700000)
+        (signals / f"tmux-x_{pane.lstrip('%')}.ctx").write_text(f"{pane}\t710000\t672300\ttmux-x\n")
+        out = bigwindow(env, "600k")
+        assert f"{pane}  big!  700000" in out and f"{pane}@tmux-x  710000" in out
+        own = f"tmux-cctbigwindow{os.getpid()}"
+        (signals / f"{own}_{pane.lstrip('%')}.ctx").write_text(f"{pane}\t720000\t682300\t{own}\n")
+        env["TMUX"] = f"{socket},4321,0"
+        out = bigwindow(env, "600k")
+        assert f"{pane}@{own}  big!  720000" in out and f"{pane}  700000" in out and f"{pane}@tmux-x  710000" in out
+    finally:
+        subprocess.run(cmd + ["kill-server"], capture_output=True)
+
+
 @pytest.mark.parametrize("conf,shown", [
     (None, "force_handoff_at=800000 (default)"),
     ("force_handoff_at=900000\n", "force_handoff_at=900000  "),

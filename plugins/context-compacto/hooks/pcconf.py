@@ -264,6 +264,9 @@ def _window_names():
 def _panes_over(limit):
     """(pane, window name, context) for each pane whose statusline export is at or over limit."""
     names = _window_names()
+    # A 4th field is the pane's server: a psmux pid, which this tmux's list doesn't show, or a tmux server's tag.
+    own = handoff.server_tag()
+    own = "" if own.isdigit() else own
     over = []
     for f in sorted(handoff.signal_dir().glob("*.ctx")):
         try:
@@ -271,12 +274,13 @@ def _panes_over(limit):
             pane, tokens = fields[0], int(fields[1])
         except (OSError, ValueError, IndexError):
             continue
-        # A 4th field is a psmux server pid, and those panes aren't in this tmux's list.
-        local = names is not None and len(fields) < 4
+        server = fields[3] if len(fields) > 3 else ""
+        local = names is not None and server == own
         if local and pane not in names:
             continue
         if tokens >= limit:
-            over.append((pane, names[pane] if local else "", tokens))
+            label = f"{pane}@{server}" if server.startswith("tmux-") else pane
+            over.append((label, names[pane] if local else "", tokens))
     return over
 
 
@@ -378,8 +382,9 @@ Note: [1m] models need the long-context beta / usage credits. On Claude Max,
 Auto-resume: /cc:autoresume on only ARMS the signal. It also requires (1) the
   session to run inside tmux and (2) compacto-resume-daemon.sh running once in
   the background. Off or daemon-not-running -> nothing auto-resumes; the block
-  message's /resume line is the manual fallback. Keyed on $TMUX_PANE, so any
-  number of parallel sessions each resume their own window.
+  message's /resume line is the manual fallback. Keyed on the tmux pane, plus
+  its server off the default one, so any number of parallel sessions each resume
+  their own window.
 
 Autonomous loop (UNATTENDED, no cap): /cc:autocompact N + /cc:continue MSG make a
   pane compact at N tokens, auto-resume, then auto-send MSG -- looping with no
