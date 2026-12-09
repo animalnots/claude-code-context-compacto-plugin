@@ -1130,7 +1130,7 @@ def test_a_tool_call_that_runs_past_the_wait_is_stopped_all_the_same(rig):
 
 
 def test_in_git_bash_python_is_given_the_transcript_in_its_windows_form(rig):
-    # Git Bash's pwd -W prints the C:/... form, the only one Python on Windows opens; "W:" stands in for "C:".
+    # Git Bash's pwd -W prints the C:/... form; this stand-in prints "W:" for "C:".
     rig.env["BASH_FUNC_pwd%%"] = '() { if [ "${1:-}" = -W ]; then printf "W:%s\\n" "$PWD"; else builtin pwd "$@"; fi; }'
     calls, python = rig.home / "python-calls", rig.home / "python"
     python.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
