@@ -174,7 +174,6 @@ def test_psmux_pane_key_carries_the_server_pid(env):
 SERVERS = {"no tmux server": (None, "7"), "the default server": ("/private/tmp/tmux-501/default,4321,0", "7"),
            "-L test": ("/private/tmp/tmux-501/test,4321,0", "tmux-test_7"),
            "-S /some/path": ("/some/path,4321,0", "tmux-path_7"), "psmux": ("/tmp/psmux-4242/default,4242,0", "4242_7")}
-TMUX_SERVERS = {k: v for k, v in SERVERS.items() if k != "psmux"}
 
 
 @pytest.mark.parametrize("tmux,key", SERVERS.values(), ids=SERVERS.keys())
@@ -194,7 +193,7 @@ def readme_statusline_export():
     return text[start:text.index("```", start)]
 
 
-@pytest.mark.parametrize("tmux,key", TMUX_SERVERS.values(), ids=TMUX_SERVERS.keys())
+@pytest.mark.parametrize("tmux,key", SERVERS.values(), ids=SERVERS.keys())
 def test_the_readme_statusline_export_writes_the_size_under_the_key_the_hooks_use(env, tmux, key):
     if tmux:
         env["TMUX"] = tmux

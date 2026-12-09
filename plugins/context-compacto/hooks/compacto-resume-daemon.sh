@@ -787,12 +787,13 @@ force_note() {
     evlog "$3"
 }
 hooked_transcript() {
-    local sess="" t
+    local sess="" t d
     [ -e "$SIGNAL_DIR/$key.hooked" ] && IFS= read -r sess < "$SIGNAL_DIR/$key.hooked"
     sess="${sess%$'\r'}"
     [ -n "$sess" ] || return 1
     for t in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$sess".jsonl; do
-        [ -f "$t" ] && { printf '%s\n' "$t"; return 0; }
+        # Python opens it, so in the C:/... form on Windows, as for HOOKS_DIR.
+        [ -f "$t" ] && d="$(cd "${t%/*}" && { pwd -W 2>/dev/null || pwd; })" && { printf '%s/%s\n' "$d" "${t##*/}"; return 0; }
     done
     return 1
 }
