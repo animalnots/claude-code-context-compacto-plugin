@@ -6,10 +6,12 @@
 # gap the way tmux-resurrect hooks do on macOS:
 #
 #   -Loop      every @claude-resume-save-interval minutes (default 5): psmux-resurrect's save, then
-#              a snapshot of each Claude pane (slot, directory, command line, session id) to
-#              ~/.psmux/claude-resume/last.json. One loop per user; it ends with the last session.
+#              a snapshot of each Claude pane (slot, directory, command line, session id) and of each
+#              window's name to ~/.psmux/claude-resume/last.json. One loop per user; it ends with the
+#              last session.
 #   -Restore   only on a fresh start (no other psmux session alive, or -Force): psmux-resurrect's
-#              restore, then -Resume. Turn it off with: set -g @claude-resume-restore 'off'
+#              restore, then the window names someone chose, then -Resume. Turn it off with:
+#              set -g @claude-resume-restore 'off'
 #   -Resume    into each saved slot that sits at a PowerShell prompt with no Claude in it, types
 #                Clear-Host
 #                Set-Location -LiteralPath '<dir>'; & '<claude.exe>' <its flags> --resume '<id>'
@@ -31,6 +33,10 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# psmux prints names in UTF-8, but a hook's console starts on the OEM code page, which garbles any
+# non-ASCII session or window name.
+$ConsoleEncoding = [Console]::OutputEncoding
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $StateDir = Split-Path -Parent $StateFile
 $LogFile = Join-Path $StateDir 'claude-resume.log'
 $ResurrectScripts = Join-Path $env:USERPROFILE '.psmux\plugins\psmux-resurrect\scripts'
@@ -158,14 +164,29 @@ function Get-ClaudePanes {
     return @($found | Sort-Object session, window, pane)
 }
 
+# Whether psmux names a window itself (automatic-rename on) or someone chose its name. psmux 3.3.8's
+# #{automatic-rename} reads "on" for every window, so this asks each window for the option instead.
+function Get-WindowNames {
+    foreach ($s in @(Get-UserSessions)) {
+        foreach ($l in @(& $PSMUX list-windows -t "=$s" -F '#{window_index}|#{window_name}' 2>$null)) {
+            $f = "$l".Split('|', 2)
+            if ($f.Count -ne 2 -or $f[0] -notmatch '^\d+$') { continue }
+            $auto = (& $PSMUX show-window-options -t "=${s}:$($f[0])" -v automatic-rename 2>$null | Out-String).Trim()
+            [pscustomobject]@{ session = $s; window = [int]$f[0]; name = $f[1]; auto = ($auto -ne 'off') }
+        }
+    }
+}
+
 function Save-Snapshot {
     $panes = @(Get-ClaudePanes)
-    $json = ConvertTo-Json -Depth 5 -InputObject ([ordered]@{ savedAt = (Get-Date).ToString('o'); panes = $panes })
+    $windows = @(Get-WindowNames)
+    $json = ConvertTo-Json -Depth 5 -InputObject ([ordered]@{ savedAt = (Get-Date).ToString('o'); panes = $panes; windows = $windows })
     # The previous snapshot stays as prev.json, for a manual retry if a save caught a shutdown.
     if (Test-Path -LiteralPath $StateFile) { Copy-Item -Force -LiteralPath $StateFile -Destination (Join-Path $StateDir 'prev.json') }
     Set-Content -LiteralPath "$StateFile.tmp" -Value $json -Encoding utf8
     Move-Item -Force -LiteralPath "$StateFile.tmp" -Destination $StateFile
-    Write-Log ('snapshot: {0} Claude pane(s){1}' -f $panes.Count, (($panes | ForEach-Object { " $($_.session):$($_.window).$($_.pane)=$($_.sessionId)" }) -join ''))
+    $names = ($windows | ForEach-Object { ' {0}:{1}{2}' -f $_.session, $_.window, $(if ($_.auto) { ' auto' } else { "=$($_.name)" }) }) -join ''
+    Write-Log ('snapshot: {0} Claude pane(s){1}; windows{2}' -f $panes.Count, (($panes | ForEach-Object { " $($_.session):$($_.window).$($_.pane)=$($_.sessionId)" }) -join ''), $names)
 }
 
 function Format-PsArg([string]$s) { "'" + $s.Replace("'", "''") + "'" }
@@ -211,12 +232,36 @@ function Invoke-Resurrect([string]$Name) {
     } catch { Write-Log "${Name}: $_" }
 }
 
+# psmux-resurrect leaves the window a fresh start opens with as it is, and creates the others under their saved
+# names with automatic-rename off, so a name psmux had made up ("pwsh", "claude.exe.old.<n>") would stick.
+function Restore-WindowNames {
+    if (-not (Test-Path -LiteralPath $StateFile)) { return }
+    try { $state = Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json } catch { Write-Log "names: unreadable snapshot: $_"; return }
+    if ($null -eq $state.windows) { Write-Log 'names: snapshot has no window names yet'; return }
+    $report = foreach ($w in @($state.windows)) {
+        $target = '={0}:{1}' -f $w.session, $w.window
+        $null = & $PSMUX display-message -p -t $target '#{window_index}' 2>$null
+        if ($LASTEXITCODE -ne 0) { " $($w.session):$($w.window) missing"; continue }
+        if ($w.auto -or -not $w.name) {
+            if (-not $DryRun) { & $PSMUX set-window-option -t $target automatic-rename on 2>$null }
+            " $($w.session):$($w.window) auto"
+        } else {
+            # rename-window also turns automatic-rename off for that window.
+            if (-not $DryRun) { & $PSMUX rename-window -t $target $w.name 2>$null }
+            " $($w.session):$($w.window)=$($w.name)"
+        }
+    }
+    Write-Log ('names{0}:{1}' -f $(if ($DryRun) { ' (dry-run)' } else { '' }), ($report -join ''))
+}
+
 function Invoke-Restore {
     if ((Get-PsmuxOption '@claude-resume-restore' 'on') -eq 'off') { return }
     $sessions = @(Get-UserSessions)
     if ($sessions.Count -gt 1 -and -not $Force) { Write-Log "restore: skipped, psmux was already running ($($sessions -join ', '))"; return }
     Write-Log "restore: fresh start ($($sessions -join ', '))"
     Invoke-Resurrect 'restore'
+    # A failure here must not keep Claude from coming back.
+    try { Restore-WindowNames } catch { Write-Log "names: $_" }
     Invoke-Resume
 }
 
@@ -254,4 +299,6 @@ try {
     if ($Loop) { Invoke-Loop }
 } catch {
     Write-Log "error: $_"
+} finally {
+    try { [Console]::OutputEncoding = $ConsoleEncoding } catch {}
 }
