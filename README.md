@@ -86,7 +86,7 @@ Go further and let a long task run *itself* across compactions: **auto-compact a
 
 ## Requirements
 
-- **Python 3.8+** on PATH (the hook is pure Python; no extra deps required, optional `pip install tiktoken` for accurate token counting).
+- **Python 3.8+** on PATH (the hook is pure Python; no extra deps required, optional `pip install tiktoken` for accurate token counting). Debian and Ubuntu ship only `python3`; `sudo apt install python-is-python3` adds the `python` command the hooks run.
 - **`claude` CLI** on PATH — the summarizer calls `claude -p` with `--system-prompt` to compress the middle.
 - **`tmux`** — only for optional auto-resume (§4). Everything else works without it.
 - Tested on macOS / Linux. Windows works under Git Bash (which Claude Code uses for hook shell-exec on Windows). Pure cmd / PowerShell support depends on whether your Claude Code build resolves `python` and `${CLAUDE_PLUGIN_ROOT}` correctly — file an issue if not. Auto-resume's daemon is a bash script and expects tmux, so it's macOS/Linux/Git-Bash.

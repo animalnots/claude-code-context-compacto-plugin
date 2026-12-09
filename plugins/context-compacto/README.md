@@ -179,11 +179,14 @@ if [ -n "${TMUX_PANE:-}" ]; then
         _cc_key="${TMUX_PANE//[^a-zA-Z0-9]/}"
         _cc_line="$(printf '%s\t%s\t%s' "$TMUX_PANE" "$CTX" "$MSG")"
         # Every tmux server numbers its panes from %0, so any but the default one adds its socket's name.
-        _cc_sock="${TMUX:-}"; _cc_sock="${_cc_sock%%,*}"
-        case "$_cc_sock" in *psmux-[0-9]*) _cc_sock="" ;; esac
+        # psmux runs a server per session and adds that server's pid instead.
+        _cc_sock="${TMUX:-}"; _cc_sock="${_cc_sock%%,*}"; _cc_tag=""
+        case "$_cc_sock" in *psmux-[0-9]*) _cc_tag="${_cc_sock#*psmux-}"; _cc_tag="${_cc_tag%%[!0-9]*}"; _cc_sock="" ;; esac
         _cc_sock="${_cc_sock##*/}"
         if [ -n "$_cc_sock" ] && [ "$_cc_sock" != default ]; then
             _cc_tag="tmux-$(printf '%s' "$_cc_sock" | LC_ALL=C tr -cd 'a-zA-Z0-9')"
+        fi
+        if [ -n "$_cc_tag" ]; then
             _cc_key="${_cc_tag}_${_cc_key}"; _cc_line="$(printf '%s\t%s' "$_cc_line" "$_cc_tag")"
         fi
         printf '%s\n' "$_cc_line" > "$_cc_sig/${_cc_key}.ctx.tmp" 2>/dev/null \
@@ -340,7 +343,7 @@ Auto-resume and the autonomous loop also run on native Windows inside [psmux](ht
 
 ## Requirements
 
-- **Python 3.8+** on PATH (`python` resolvable). On Windows, use the [python.org installer](https://www.python.org/downloads/) which adds `python` to PATH; on macOS/Linux, install via your package manager.
+- **Python 3.8+** on PATH (`python` resolvable). On Windows, use the [python.org installer](https://www.python.org/downloads/) which adds `python` to PATH; on macOS/Linux, install via your package manager. Debian and Ubuntu ship only `python3`; `sudo apt install python-is-python3` adds the `python` command the hooks run.
 - **Claude CLI** (`claude`) on PATH — the hook calls `claude -p` to do the summarization.
 - Optional: `pip install tiktoken` for accurate token counting (otherwise a 3-chars-per-token estimate is used).
 
