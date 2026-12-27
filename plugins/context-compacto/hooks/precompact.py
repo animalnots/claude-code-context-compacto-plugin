@@ -599,7 +599,9 @@ def _summarize(model_id, text):
             [claude_bin, "-p", "--model", model_id,
              "--system-prompt", system_prompt,
              "--no-session-persistence", "--output-format", "text",
-             "--tools", ""],
+             # --tools "" drops only built-in tools, tool search included, so without
+             # --strict-mcp-config every MCP server's full tool schemas are sent too.
+             "--tools", "", "--strict-mcp-config"],
             input=_build_user_prompt(text), capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=240, env=summarizer_env
         )

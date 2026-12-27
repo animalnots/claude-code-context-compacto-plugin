@@ -426,6 +426,15 @@ def test_a_fork_gets_the_subagent_transcripts_of_the_session_it_was_made_from(fo
     assert os.path.samefile(carried, tmp_path / "t" / "subagents" / "agent-a1b2c3d4e5f6a7b8c.jsonl")
 
 
+def test_the_summarizer_is_given_no_tools_and_no_mcp_servers(forking, tmp_path):
+    summarizer = tmp_path / "bin" / "claude"
+    summarizer.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >'{tmp_path}/args'\n" + summarizer.read_text().split("\n", 1)[1])
+    assert re.search(r"/resume \S+", forking.decide("manual"))
+    args = (tmp_path / "args").read_text().split("\n")
+    assert args[args.index("--tools") + 1] == ""
+    assert "--strict-mcp-config" in args and "--mcp-config" not in args
+
+
 def test_a_fork_ends_the_handoff_owed_by_a_slim_copy_in_the_pane(forking, env):
     slim = pathlib.Path(env["COMPACTO_SIGNAL_DIR"]) / f"{forking.pane_id.lstrip('%')}.slim"
     slim.write_text("s-source\ts-copy\n")

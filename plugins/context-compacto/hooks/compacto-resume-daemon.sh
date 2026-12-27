@@ -287,7 +287,11 @@ pane_pending_compact() {
     # visible: each pending command renders as its own "❯ /compact" line. Whole-line
     # match so prose merely mentioning /compact can't trip it; a false positive only
     # delays a retry (wedge alert still fires), never stacks a second compact.
-    $TMUX_CMD capture-pane -p -t "$1" 2>/dev/null | grep -qE '^\s*❯?\s*/compact\s*$'
+    # One that ran and failed stays on screen too, its result on the next line. A queued one can
+    # have a ⎿ line there as well ("Queued · ctrl+x …"), so only a result's own words rule it out.
+    $TMUX_CMD capture-pane -p -t "$1" 2>/dev/null \
+        | awk 'NR > 1 && !/^ *⎿[^A-Za-z]*(Compaction blocked|Error during compaction)/ { print last } { last = $0 } END { print last }' \
+        | grep -qE '^\s*❯?\s*/compact\s*$'
 }
 # The text in the pane's input box (its "❯" line plus wrapped lines), or status 1 when no box is
 # on screen. Same box test as classify. Read as bytes in the C locale: the box starts with "❯"
@@ -479,8 +483,8 @@ file_age()   { echo $(( $(date +%s) - $(file_mtime "$1") )); }
 # Behavior 4 keeps per-pane memory indexed by pane number (%12 -> 12). It starts empty, so
 # after a daemon restart, panes that are already idle count as seen.
 PANE_STATE=(); PANE_UNSEEN=(); PANE_READ_AT=(); PANE_CONTINUED=(); PANE_QUIET=(); HANDOFF_UNHOOKED=(); HANDOFF_STALE=()
-# "=" panes handing off afresh after a stale fork was dropped. The compaction that made the fork still
-# echoes "❯ /compact" on screen, which pane_pending_compact can't tell from a queued one.
+# "=" panes handing off afresh after a stale fork was dropped. The "❯ /compact" that made the fork is still on screen
+# and mustn't hold them back.
 HANDOFF_REDO=()
 # "=" panes a scroll is holding back this poll, and those whose scroll is already in events.log.
 HANDOFF_HELD=(); HANDOFF_SCROLL_LOGGED=(); BOX_HELD_LOGGED=(); TYPE_SEEN=""
@@ -648,8 +652,12 @@ handoff_step() {
         handoff_gate_open && handoff_at_limit "$sess" "$started" && limit_recover "$sess"
         return 0
     fi
-    if [ "$st" = done ] && is_num "${ended:-}" && [ $(( $(date +%s) - ended )) -le "$HANDOFF_ADOPT" ] \
-        && handoff_usable "$key"; then
+    # Once its /compact has failed, a handoff counts at any age, or each retry would cost a whole turn, as long as no
+    # turn has run since. One cut short with Esc fires no Stop, so that takes the transcript, read only once a /compact
+    # could go in.
+    if [ "$st" = done ] && is_num "${ended:-}" && handoff_usable "$key" \
+        && { [ $(( $(date +%s) - ended )) -le "$HANDOFF_ADOPT" ] \
+            || { [ -s "$fc" ] && pane_idle "$ctgt" && box_free "/compact" && turn_is "$prompt"; }; }; then
         compact_after_handoff "$prompt"
         return 0
     fi
@@ -1050,7 +1058,7 @@ while true; do
                     if [ "$n" -eq "$MAX_FAILS" ]; then
                         # ${n} must stay braced: bash pulls the multibyte × into a bare $n's
                         # name, and under set -u that unset "n×" variable killed the daemon.
-                        echo "compacto-resume-daemon: pane $ctgt WEDGED — /compact fired ${n}× but never executed (likely stuck queued input); backing off to ${WEDGE_BACKOFF}s. Clear the pane to recover." >&2
+                        echo "compacto-resume-daemon: pane $ctgt WEDGED — /compact brought no fork ${n}×, so it failed (the pane shows why) or is stuck in the pane's input queue (clear that); backing off to ${WEDGE_BACKOFF}s." >&2
                         evlog "WEDGED $ctgt fails=$n backoff=${WEDGE_BACKOFF}s"
                     else
                         [ -n "$DEBUG" ] && echo "compacto-resume-daemon[dbg]: release .compacting $ctgt — idle+oversized ${gate}s, no fork (genuine fail #$n; will retry)" >&2
@@ -1080,7 +1088,7 @@ while true; do
             # Belt-and-braces independent of marker state: if a /compact is already visibly
             # queued in this pane, another one can only stack behind it. Not for one Claude Code
             # asked for: it can follow the last compaction closely, whose own "❯ /compact" line is
-            # then still on screen, and this can't tell that line from a queued one.
+            # then still on screen.
             if [ "$want" = 0 ] && pane_pending_compact "$ctgt"; then
                 [ -n "$DEBUG" ] && echo "compacto-resume-daemon[dbg]: skip $ctgt val=$val — a /compact is already queued in the pane" >&2
                 continue

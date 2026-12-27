@@ -37,8 +37,9 @@ ap.add_argument("--limit", default="no")
 # How each typed /resume plays out, in the same way: ok, or eat (a turn of its own runs instead and the
 # session stays, as when a self-continuing agent's next turn swallows the keys).
 ap.add_argument("--resume", default="ok")
-# How each typed /compact plays out, in the same way: ok, or freeze (it stays queued and never runs, while the
-# pane looks idle, as a queue that froze behind a turn).
+# How each typed /compact plays out, in the same way: ok, fail (it runs but brings no fork, as when the summarizer's
+# request is refused), or freeze (it stays queued and never runs, while the pane looks idle, as a queue that froze
+# behind a turn).
 ap.add_argument("--compact", default="ok")
 ap.add_argument("--hooked", action="store_true", help="this session runs the plugin's Stop hook")
 ap.add_argument("--old-hooks", action="store_true", help="its Stop hook stamps the session but not the turn")
@@ -192,6 +193,7 @@ def handoff(command):
     if at_limit:
         refuse(prompt, "/" + command)
         return
+    write_entries({"type": "user", "promptId": prompt, "message": {"role": "user", "content": "/" + command}})
     busy_for(1.5)
     if how == "ok":
         stop(prompt)
@@ -300,17 +302,25 @@ def background_turn():
         handoff(cmd[1:])
 
 
-def compact():
+def compact(fails):
     history.append("❯ /compact")
     render(True)
-    reason = precompact("manual")
-    if "transcript too short" in reason:
+    reason = "Fork not created: no summary, fork skipped" if fails else precompact("manual")
+    if fails:
+        log("COMPACT_FAILED")
+    elif "transcript too short" in reason:
         fork = str(uuid.uuid4())
         (signals / f"{key}.resume").write_text(f"{pane}\t{fork}{line_end}")
         log(f"COMPACTED {fork}")
     else:
         log(f"COMPACT_BLOCKED {reason}")
     time.sleep(0.5)
+    if fails:             # the others draw none, so their tests also cover a result the daemon can't make out
+        history.append(f"  ⎿ \u00a0Compaction blocked by PreCompact hook: {reason}")
+    prompt = str(uuid.uuid4())
+    write_entries(*({"type": "user", "promptId": prompt, "message": {"role": "user", "content": text}} for text in (
+        "<local-command-caveat>Run directly in Claude Code.</local-command-caveat>",
+        "<command-name>/compact</command-name>\n<command-message>compact</command-message>")))
     render(False)
 
 
@@ -362,17 +372,19 @@ for line in typed_lines():
     cmd = line.strip()
     log(f"TYPED {cmd}")
     if cmd == "/compact":
-        if next_of(compacts) == "freeze":
-            history.append("❯ /compact")
+        how = next_of(compacts)
+        if how == "freeze":
+            history.append("❯ /compact\n  ⎿  Queued · ctrl+x ctrl+s to send now")
             render(False)
             log("FROZEN")
         else:
-            compact()
+            compact(fails=how == "fail")
     elif cmd == "turn":
         turn()
     elif cmd in ("skillturn", "toolturn"):
         tool_turn(cmd == "skillturn")
     elif cmd == "work":
+        write_entries({"type": "user", "promptId": str(uuid.uuid4()), "message": {"role": "user", "content": cmd}})
         busy_for(3)       # a turn cut short with Esc: no Stop
         render(False)
     elif cmd.startswith("/resume "):
