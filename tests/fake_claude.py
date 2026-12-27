@@ -13,6 +13,7 @@ import select
 import subprocess
 import sys
 import termios
+import textwrap
 import time
 import uuid
 
@@ -38,8 +39,8 @@ ap.add_argument("--limit", default="no")
 # session stays, as when a self-continuing agent's next turn swallows the keys).
 ap.add_argument("--resume", default="ok")
 # How each typed /compact plays out, in the same way: ok, fail (it runs but brings no fork, as when the summarizer's
-# request is refused), or freeze (it stays queued and never runs, while the pane looks idle, as a queue that froze
-# behind a turn).
+# request is refused), freeze (it stays queued and never runs, while the pane looks idle, as a queue that froze behind a
+# turn), or lost (its keys vanish, so nothing shows it).
 ap.add_argument("--compact", default="ok")
 ap.add_argument("--hooked", action="store_true", help="this session runs the plugin's Stop hook")
 ap.add_argument("--old-hooks", action="store_true", help="its Stop hook stamps the session but not the turn")
@@ -98,6 +99,15 @@ short = pathlib.Path(args.log).with_name("precompact.jsonl")
 short.write_text('{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n')
 # Lines of the conversation still on screen. A /compact that ran stays there, as in a resumed fork.
 history = [args.note] if args.note else []
+# The hook blocks every /compact, so Claude Code draws the first line under each; only the hook's words after it tell
+# how it went.
+BLOCKED = 'Compaction blocked by PreCompact hook: [python "${CLAUDE_PLUGIN_ROOT}/hooks/precompact.py"]: '
+PREVIEW = "precompact blocked (manual); preview at /w/.claude/summaries/5b1f3c2e-8d4a-4e6b-9c0d-1a2b3c4d5e6f-20261111.md. "
+WORKED = (PREVIEW + "Summarized middle with sonnet. Compressed fork written. Resume in this chat with:  /resume {0}   (or  "
+          "claude --resume {0}  from a new shell).")
+FAILED = (PREVIEW + "Fork not created: no summary, fork skipped Summary error: model 'sonnet' (200k) failed: claude exit=1 "
+          "stdout=You've hit your session limit stderr= | model 'opus[1m]' (1m) failed: claude exit=1 stdout=You've hit "
+          "your session limit stderr= (middle kept raw in preview).")
 
 
 def next_of(plays):
@@ -109,7 +119,7 @@ at_limit = next_of(limits) == "yes"
 
 def log(event):
     with open(args.log, "a") as f:
-        f.write(f"{time.time():.3f}\t{event}\n")
+        f.write(f"{time.time():.6f}\t{event}\n")
 
 
 def render(busy):
@@ -127,8 +137,22 @@ def render(busy):
     sys.stdout.write("\033[2J\033[H⏺ fake claude\n" + "".join(h + "\n" for h in history) + "\n" + waiting + status
                      + "\n" + box)
     sys.stdout.flush()
+
+
+def report_size(grown=0):
+    """The statusline command, which Claude Code runs for a session just opened and after a reply, not after a /compact the
+    hook blocked."""
+    global msgs, ctx
+    msgs, ctx = msgs + grown, ctx + grown
     if not args.no_ctx:
         (signals / f"{key}.ctx").write_text(f"{pane}\t{ctx}\t{msgs}{line_end}")
+
+
+def turn_over():
+    """The prompt is back, however the turn ended, and the size it grew to is reported a moment later."""
+    render(False)
+    time.sleep(0.5)
+    report_size(grown=1000)
 
 
 def hook(script, payload):
@@ -193,7 +217,6 @@ def handoff(command):
     if at_limit:
         refuse(prompt, "/" + command)
         return
-    write_entries({"type": "user", "promptId": prompt, "message": {"role": "user", "content": "/" + command}})
     busy_for(1.5)
     if how == "ok":
         stop(prompt)
@@ -213,13 +236,13 @@ def handoff(command):
     elif how == "apierror":
         stop(prompt, event="StopFailure")
     elif how == "interrupt":
-        render(False)
+        turn_over()
         log("INTERRUPTED")
         time.sleep(1)
         later = str(uuid.uuid4())
         busy_for(1)
         stop(later)
-    render(False)
+    turn_over()
     log("IDLE")
 
 
@@ -236,7 +259,7 @@ def turn():
     log(f"AUTO_COMPACT_BLOCKED {precompact('auto')}")
     busy_for(0.5)
     stop(str(uuid.uuid4()))
-    render(False)
+    turn_over()
     log("IDLE")
 
 
@@ -252,7 +275,7 @@ def tool_turn(handoff_skill):
             log("REMINDED " + json.loads(out)["hookSpecificOutput"]["additionalContext"])
     busy_for(1)
     stop(prompt)
-    render(False)
+    turn_over()
     log("IDLE")
 
 
@@ -293,7 +316,7 @@ def background_turn():
         log("INTERRUPTED")
     else:
         stop(prompt)
-    render(False)
+    turn_over()
     log("IDLE")
     if queued:
         cmd, queued = queued, ""
@@ -302,26 +325,33 @@ def background_turn():
         handoff(cmd[1:])
 
 
-def compact(fails):
-    history.append("❯ /compact")
+def compact(command, fails):
+    history.append("❯ " + command)
     render(True)
-    reason = "Fork not created: no summary, fork skipped" if fails else precompact("manual")
-    if fails:
-        log("COMPACT_FAILED")
-    elif "transcript too short" in reason:
-        fork = str(uuid.uuid4())
-        (signals / f"{key}.resume").write_text(f"{pane}\t{fork}{line_end}")
-        log(f"COMPACTED {fork}")
+    said = precompact("manual")
+    if "transcript too short" not in said:
+        outcome = f"COMPACT_BLOCKED {said}"
+    elif fails:
+        said, outcome = FAILED, "COMPACT_FAILED"
     else:
-        log(f"COMPACT_BLOCKED {reason}")
+        fork = str(uuid.uuid4())
+        said, outcome = WORKED.format(fork), f"COMPACTED {fork}"
+        if "auto_resume=1" in (pathlib.Path.home() / ".claude" / "precompact.conf").read_text():
+            (signals / f"{key}.resume").write_text(f"{pane}\t{fork}{line_end}")
     time.sleep(0.5)
-    if fails:             # the others draw none, so their tests also cover a result the daemon can't make out
-        history.append(f"  ⎿ \u00a0Compaction blocked by PreCompact hook: {reason}")
-    prompt = str(uuid.uuid4())
-    write_entries(*({"type": "user", "promptId": prompt, "message": {"role": "user", "content": text}} for text in (
-        "<local-command-caveat>Run directly in Claude Code.</local-command-caveat>",
-        "<command-name>/compact</command-name>\n<command-message>compact</command-message>")))
+    first, *rest = textwrap.wrap(BLOCKED + said, os.get_terminal_size().columns - 5)
+    history.append("\n     ".join([f"  ⎿ \u00a0{first}", *rest]))
     render(False)
+    log(outcome)
+
+
+def reopen(path):
+    """Another session of this project, opened at the size its last reply left; a slim copy's replies hold none."""
+    global session, transcript, msgs, ctx
+    session, transcript = path.stem, path
+    history.clear()
+    replies = [e["message"] for e in map(json.loads, path.read_text().splitlines()) if e.get("type") == "assistant"]
+    msgs = ctx = replies[-1].get("usage", {}).get("input_tokens", 0) if replies else 0
 
 
 def typed_lines():
@@ -358,6 +388,7 @@ if raw:
 if args.hooked:
     stop(str(uuid.uuid4()))
 render(False)
+report_size()
 log("READY")
 if args.turn:
     background_turn()
@@ -371,37 +402,40 @@ for line in typed_lines():
         continue
     cmd = line.strip()
     log(f"TYPED {cmd}")
-    if cmd == "/compact":
+    if cmd.split(" ")[0] == "/compact":
         how = next_of(compacts)
         if how == "freeze":
             history.append("❯ /compact\n  ⎿  Queued · ctrl+x ctrl+s to send now")
             render(False)
             log("FROZEN")
+        elif how == "lost":
+            render(False)
+            log("LOST")
         else:
-            compact(fails=how == "fail")
+            compact(cmd, fails=how == "fail")
     elif cmd == "turn":
         turn()
     elif cmd in ("skillturn", "toolturn"):
         tool_turn(cmd == "skillturn")
     elif cmd == "work":
-        write_entries({"type": "user", "promptId": str(uuid.uuid4()), "message": {"role": "user", "content": cmd}})
         busy_for(3)       # a turn cut short with Esc: no Stop
-        render(False)
+        turn_over()
     elif cmd.startswith("/resume "):
         if next_of(resumes) == "eat":
             busy_for(1)
             stop(str(uuid.uuid4()))
+            turn_over()
             log("ATE_RESUME")
         else:
             time.sleep(0.3)   # loading the fork, so its size lands after the daemon drops the old one
-            fork = cmd.split(None, 1)[1]
-            if (transcript.parent / f"{fork}.jsonl").exists():
-                # A slim copy is due its handoff whatever its size, so it reads 0 here, under every threshold.
-                session, transcript, msgs, ctx = fork, transcript.parent / f"{fork}.jsonl", 0, 0
+            path = transcript.parent / f"{cmd.split(None, 1)[1]}.jsonl"
+            if path.exists():
+                reopen(path)
             else:
                 session, msgs, ctx = str(uuid.uuid4()), 1000, 1000
             at_limit = next_of(limits) == "yes"
-        render(False)
+            render(False)
+            report_size()
     elif cmd.startswith("/"):
         handoff(cmd[1:])
     else:

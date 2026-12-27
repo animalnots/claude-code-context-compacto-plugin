@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from conftest import HOOKS, run_hook
+from conftest import HOOKS, drawn, read_compact, run_hook
 
 S1 = "11111111-aaaa-4bbb-8ccc-000000000001"
 P1 = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -433,6 +433,45 @@ def test_the_summarizer_is_given_no_tools_and_no_mcp_servers(forking, tmp_path):
     args = (tmp_path / "args").read_text().split("\n")
     assert args[args.index("--tools") + 1] == ""
     assert "--strict-mcp-config" in args and "--mcp-config" not in args
+
+
+def summarizer_calls(tmp_path, body):
+    """A stand-in summarizer that runs body before it answers. Returns a function listing its calls so far, each "strict"
+    when it was given --strict-mcp-config, else "plain"."""
+    calls = tmp_path / "calls"
+    (tmp_path / "bin" / "claude").write_text(
+        "#!/bin/sh\ncat >/dev/null\ncall=plain\nfor a; do [ \"$a\" != --strict-mcp-config ] || call=strict; done\n"
+        f"echo $call >>'{calls}'\n{body}\necho '## Narrative'\necho 'What happened.'\n")
+    return lambda: calls.read_text().split()
+
+
+def refuse_strict(words):
+    """A line for that body: it refuses --strict-mcp-config with these words, as Claude Code does."""
+    return f'[ $call = plain ] || {{ echo "{words}" >&2; exit 1; }}'
+
+
+MANAGED = refuse_strict("You cannot use --strict-mcp-config when an enterprise MCP config is present")
+LIMITED = 'echo "You\'ve hit your session limit"; exit 1'
+
+
+@pytest.mark.parametrize("body,says,called", [
+    pytest.param(MANAGED, "/resume ", ["strict", "plain"], id="a managed-mcp.json is deployed"),
+    pytest.param(refuse_strict("error: unknown option '--strict-mcp-config'"), "/resume ", ["strict", "plain"], id="an older Claude Code"),
+    pytest.param(f"{MANAGED}\n{LIMITED}", "session limit", ["strict", "plain"] * 2, id="refused, then at the session limit"),
+    pytest.param(LIMITED, "session limit", ["strict"] * 2, id="at the session limit")])
+def test_only_a_summarizer_refused_for_its_strict_flag_is_called_again_without_it(forking, tmp_path, body, says, called):
+    calls = summarizer_calls(tmp_path, body)
+    assert says in forking.decide("manual")
+    assert calls() == called            # to each of the two models while none answers
+
+
+def test_the_daemon_knows_a_failed_compact_by_the_hooks_own_words(forking, tmp_path):
+    worked = drawn(forking.decide("manual"), 60)
+    summarizer_calls(tmp_path, "exit 1")
+    failed = drawn(forking.decide("manual"), 60)
+    assert read_compact(tmp_path, ["❯ /compact", *worked]) == "pending"
+    assert read_compact(tmp_path, ["❯ /compact", *failed]) == "failed"
+    assert read_compact(tmp_path, failed[-2:]) == "failed"       # all a small pane has left of it
 
 
 def test_a_fork_ends_the_handoff_owed_by_a_slim_copy_in_the_pane(forking, env):

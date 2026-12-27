@@ -17,7 +17,7 @@ import uuid
 
 import pytest
 
-from conftest import run_hook
+from conftest import drawn, read_compact, run_hook
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DAEMON = ROOT / "plugins" / "context-compacto" / "hooks" / "compacto-resume-daemon.sh"
@@ -55,7 +55,7 @@ class Rig:
               compact="ok", old_hooks=False, done_for="3s", dialog=False, context=None, limit="no", suggest="",
               echo_after="0", faint_rule=False, blurred=False, session=None, raw=False, turn=0, tool=0,
               turn_skill=False, turn_dialog=False, queued="", deaf=False, stale_dialog=False, compacting="",
-              note="", permission=False, turn_prompt=""):
+              note="", permission=False, turn_prompt="", size=(120, 30)):
         if session:
             # Where Claude Code keeps it, so the daemon can find it from the session id alone.
             moved = self.home / ".claude" / "projects" / "-w" / f"{session}.jsonl"
@@ -74,7 +74,7 @@ class Rig:
             + (["--turn-dialog"] if turn_dialog else []) + (["--deaf"] if deaf else []) \
             + (["--stale-dialog"] if stale_dialog else []) + (["--compacting", compacting] if compacting else []) \
             + (["--permission"] if permission else []) + (["--turn-prompt", turn_prompt] if turn_prompt else [])
-        subprocess.run(self.tmux + ["new-session", "-d", "-s", "t", "-n", window, "-x", "120", "-y", "30",
+        subprocess.run(self.tmux + ["new-session", "-d", "-s", "t", "-n", window, "-x", str(size[0]), "-y", str(size[1]),
                                     shlex.join(cmd)], env=self.env, check=True)
         self.target = subprocess.run(self.tmux + ["display-message", "-p", "-t", "t", "#{pane_id}"],
                                      capture_output=True, text=True, check=True).stdout.strip()
@@ -94,6 +94,10 @@ class Rig:
     def pane(self, fmt, target=None):
         return subprocess.run(self.tmux + ["display-message", "-p", "-t", target or self.target, fmt],
                               capture_output=True, text=True, check=True).stdout.strip()
+
+    def screen(self):
+        return subprocess.run(self.tmux + ["capture-pane", "-p", "-t", self.target], capture_output=True, text=True,
+                              check=True).stdout
 
     def scroll(self):
         """Scrolls the pane up as the wheel does, which puts it in copy-mode."""
@@ -189,6 +193,10 @@ class Rig:
     def signal(self, suffix):
         n = self.target.lstrip("%")
         return self.signals / f"{self.tag}_{n}.{suffix}" if self.tag else self.signals / f"{n}.{suffix}"
+
+    def report(self, size):
+        """The statusline runs again, as it also does by itself while the session is idle."""
+        self.signal("ctx").write_text(f"{self.target}\t{size}\t{size}\n")
 
     def want(self, size):
         """A compaction left to the daemon at this size, as the hook leaves Claude Code's own one."""
@@ -469,7 +477,17 @@ def test_claude_codes_own_compaction_mid_turn_runs_at_the_next_idle_prompt(rig):
     assert "AUTO_COMPACT_BLOCKED precompact: the resume daemon compacts this pane once the turn ends" in rig.events()
     assert rig.times("TYPED /compact")[0] > rig.times("IDLE")[0]
     assert ", asked by Claude Code" in rig.daemon_log()
+    rig.wait_log("resume-confirmed")
     assert not rig.signal("compactwant").exists()
+
+
+def test_a_fork_no_smaller_than_claude_codes_request_is_not_compacted_again(rig):
+    rig.start("gloss", 100000, daemon=False)
+    rig.want(1000)                       # the size the stand-in's forks report
+    rig.start_daemon()
+    rig.wait_log("resume-confirmed")
+    time.sleep(5)                        # past the re-arm grace and the floor between compactions
+    assert len(rig.typed()) == 2 and rig.typed()[0] == "/compact"
 
 
 def test_a_left_compaction_is_dropped_once_the_session_is_smaller(rig):
@@ -657,53 +675,191 @@ def test_a_compaction_asked_for_again_while_the_last_one_is_stuck_in_the_queue_i
     rig.want(100000)
     rig.start_daemon()
     rig.wait_for("FROZEN")
-    time.sleep(0.5)                      # the daemon drops the reading it fired on; the statusline writes the next
-    rig.signal("ctx").write_text(f"{rig.target}\t100000\t100000\n")
+    time.sleep(1.1)                      # so this size is newer than the /compact in whole seconds too
+    rig.report(100000)
     rig.want(100000)                     # Claude Code asked again, in a turn the stuck /compact waited behind
     time.sleep(4)                        # past the re-arm grace and the floor between compactions
     assert rig.typed() == ["/compact"]
 
 
-RAN = "  ⎿ \u00a0Compaction blocked by PreCompact hook: Fork not created: no summary, fork skipped"
+COMPACT = "❯ /compact"
 QUEUED = "  ⎿  Queued · ctrl+x ctrl+s to send now"
+WORKED = ("precompact blocked (manual); preview at /w/p.md. Summarized middle with sonnet. Compressed fork written. Resume in "
+          "this chat with:  /resume 4eefd22c   (or  claude --resume 4eefd22c  from a new shell).")
+REFUSED = ("precompact: /compact-handoff started at 14:00:00 and hasn't finished (still running, or its turn was interrupted), "
+           "so compacting now could lose what it was saving. Run /compact again within 2 minutes to compact anyway.")
+FAILED = ("precompact blocked (manual); preview at /w/p.md. Fork not created: no summary, fork skipped Summary error: model "
+          "'sonnet' (200k) failed: claude exit=1 stdout=You've hit your session limit stderr= (middle kept raw in preview).")
+UNWRITTEN = ("precompact blocked (manual); preview at /w/p.md. Summarized middle with sonnet. Fork not created: OSError: "
+             "[Errno 28] No space left on device")
+TURN = ["", "❯ go on", "", "⏺ Done.", "", "✻ Worked for 3s · done 11:09", ""]
+
+
+def crlf(lines):
+    return [line + "\r" for line in lines]
 
 
 @pytest.mark.parametrize("locale", ["en_US.UTF-8", "C"])
-@pytest.mark.parametrize("lines,pending", [
-    pytest.param(["❯ /compact", RAN], False, id="ran"),
-    pytest.param(["❯ /compact", "  ⎿ \u00a0Error during compaction: API Error"], False, id="ran-natively"),
-    pytest.param(["❯ /compact", RAN, "❯ /compact", RAN], False, id="ran-twice"),
-    pytest.param(["❯ /compact", QUEUED], True, id="queued"),
-    pytest.param(["❯ /compact"], True, id="queued-with-no-line-under-it"),
-    pytest.param(["❯ /compact", RAN, "❯ /compact", QUEUED], True, id="queued-after-one-that-ran"),
-    pytest.param(["❯ /compact", "❯ /compact", RAN], True, id="queued-before-one-that-ran"),
-    pytest.param(["❯ /compact", "⏺ Compaction blocked by PreCompact hook"], True, id="queued-above-prose"),
-    pytest.param(["⏺ Type /compact yourself."], False, id="prose"),
+@pytest.mark.parametrize("lines,read", [
+    pytest.param([COMPACT, *drawn(WORKED)], "pending", id="worked"),
+    pytest.param([COMPACT, *drawn(REFUSED)], "pending", id="refused"),
+    pytest.param([COMPACT, *drawn(FAILED)], "failed", id="failed"),
+    pytest.param([COMPACT, *drawn(UNWRITTEN)], "failed", id="its-fork-was-not-written"),
+    pytest.param([COMPACT, "  ⎿ \u00a0Error during compaction: API Error"], "failed", id="failed-natively"),
+    pytest.param([COMPACT, QUEUED], "pending", id="queued"),
+    pytest.param([COMPACT], "pending", id="queued-with-no-line-under-it"),
+    pytest.param([COMPACT, *drawn(FAILED), COMPACT, QUEUED], "pending", id="failed-then-queued"),
+    pytest.param([COMPACT, *drawn(FAILED), COMPACT], "pending", id="failed-then-queued-with-no-line-under-it"),
+    pytest.param([COMPACT, *drawn(FAILED), "  /compact"], "pending", id="failed-then-queued-with-no-pointer"),
+    pytest.param([COMPACT, *drawn(FAILED), COMPACT, *drawn(WORKED)], "pending", id="failed-then-worked"),
+    pytest.param([COMPACT, *drawn(FAILED), COMPACT + " keep the notes", *drawn(WORKED)], "pending",
+                 id="failed-then-worked-with-instructions"),
+    pytest.param([COMPACT, *drawn(WORKED), COMPACT, *drawn(FAILED)], "failed", id="worked-then-failed"),
+    pytest.param([COMPACT, COMPACT, *drawn(FAILED)], "failed", id="queued-before-one-that-failed"),
+    pytest.param([COMPACT, *drawn(REFUSED), *TURN], "pending", id="refused-then-a-turn"),
+    pytest.param([COMPACT, *drawn(REFUSED), *TURN, COMPACT, *drawn(FAILED)], "failed", id="refused-then-a-turn-then-failed"),
+    pytest.param([COMPACT, *drawn(FAILED), *TURN], "failed", id="failed-then-a-turn"),
+    *(pytest.param([COMPACT, *drawn(FAILED, w)], "failed", id=f"failed-{w}-wide") for w in (11, 16, 23, 40, 60)),
+    *(pytest.param([COMPACT, *drawn(UNWRITTEN, w)], "failed", id=f"its-fork-was-not-written-{w}-wide") for w in (11, 16, 23, 40)),
+    *(pytest.param([COMPACT, *drawn(WORKED, w)], "pending", id=f"worked-{w}-wide") for w in (11, 16, 23, 40, 60)),
+    pytest.param(drawn(FAILED, 40)[1:], "failed", id="failed-its-command-off-the-top"),
+    pytest.param(drawn(FAILED, 40)[-2:], "failed", id="failed-only-its-end-left"),
+    pytest.param(drawn(WORKED, 40)[1:], "", id="worked-its-command-off-the-top"),
+    pytest.param(crlf([COMPACT, *drawn(UNWRITTEN, 16)]), "failed", id="failed-crlf"),
+    pytest.param(crlf([COMPACT, *drawn(FAILED), COMPACT, QUEUED]), "pending", id="failed-then-queued-crlf"),
+    pytest.param([COMPACT, "⏺ Compaction blocked by PreCompact hook"], "pending", id="queued-above-prose"),
+    pytest.param([COMPACT, *drawn(WORKED), "", "⏺ A failed one reads", "  Fork not created: no summary"], "pending",
+                 id="worked-then-prose-on-a-failed-one"),
+    pytest.param(["⏺ Type /compact yourself."], "", id="prose"),
 ])
-def test_only_a_compact_that_has_not_run_counts_as_pending(tmp_path, lines, pending, locale):
-    check = re.search(r"^pane_pending_compact\(\) \{.*?^\}", DAEMON.read_text(), re.S | re.M).group(0)
-    screen = tmp_path / "screen"
-    screen.write_text("\n".join(["⏺ fake claude", *lines, "", "─" * 40, "❯\u00a0", "─" * 40]) + "\n")
-    r = subprocess.run(["bash", "-c", f'shown() {{ cat "$SCREEN"; }}\nTMUX_CMD=shown\n{check}\npane_pending_compact %0'],
-                       env=dict(os.environ, LC_ALL=locale, SCREEN=str(screen)), capture_output=True, text=True)
-    assert (r.returncode == 0, r.stderr) == (pending, "")
+def test_only_a_compact_whose_own_result_says_it_failed_stops_counting_as_pending(tmp_path, lines, read, locale):
+    screen = [*lines, "", "─" * 40, "❯\u00a0", "─" * 40]
+    assert read_compact(tmp_path, screen, locale) == read
 
 
-def test_a_failed_compact_is_tried_again_after_the_back_off(rig):
+TALL, SMALL = (120, 30), (60, 12)        # a /compact's result pushes its own line off the top of the small one
+sizes = pytest.mark.parametrize("size", [TALL, SMALL], ids=["tall pane", "small pane"])
+
+
+@sizes
+def test_a_failed_compact_is_tried_again_after_the_back_off(rig, size):
     rig.env["COMPACTO_COMPACT_COOLDOWN"] = "3"
-    rig.start("gloss", 300000, compact="fail,ok")
+    rig.start("gloss", 300000, compact="fail,ok", size=size)
+    rig.wait_for("COMPACT_FAILED")
+    assert (COMPACT in rig.screen()) == (size == TALL)
     typed = rig.wait_typed(3)
     assert typed[:2] == ["/compact", "/compact"] and typed[2].startswith("/resume ")
     first, second = rig.times("TYPED /compact")
     assert second - first >= 3
 
 
+def test_a_failed_compact_claude_code_asked_for_is_tried_again(rig):
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "3"
+    rig.start("gloss", 170000, daemon=False, compact="fail,ok")
+    rig.want(170000)
+    rig.start_daemon()
+    typed = rig.wait_typed(3)
+    assert typed[:2] == ["/compact", "/compact"] and typed[2].startswith("/resume ")
+    assert rig.daemon_log().count(", asked by Claude Code") == 2
+
+
+def no_auto_resume(rig):
+    (rig.home / ".claude" / "precompact.conf").write_text(f"auto_compact_at={THRESH}\n")
+
+
+@sizes
+@pytest.mark.parametrize("asked", [False, True], ids=["over the threshold", "asked by Claude Code"])
+def test_a_compact_that_made_its_fork_is_not_typed_again(rig, size, asked):
+    no_auto_resume(rig)                  # so the pane stays in the old session, at its size
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "2"
+    msgs = 100000 if asked else 300000
+    rig.start("gloss", msgs, size=size, daemon=False)
+    if asked:
+        rig.want(msgs)
+    rig.start_daemon()
+    rig.wait_for("COMPACTED")
+    assert (COMPACT in rig.screen()) == (size == TALL)
+    if size == TALL:
+        time.sleep(1.1)
+        rig.report(msgs)
+    time.sleep(9)                        # past three back-offs
+    assert rig.typed() == ["/compact"]
+
+
+def test_a_failed_compact_is_not_tried_again_once_one_you_typed_made_its_fork(rig):
+    no_auto_resume(rig)
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "4"
+    rig.start("gloss", 300000, compact="fail,ok")
+    rig.wait_for("COMPACT_FAILED")
+    rig.keys("/compact keep the notes", "Enter")
+    rig.wait_for("COMPACTED")
+    time.sleep(9)                        # past two back-offs
+    assert rig.typed() == ["/compact", "/compact keep the notes"]
+
+
+def cut_short_handoff(rig):
+    """A handoff of session SID ended with Esc, so with no Stop: the hook refuses the first /compact after it."""
+    rig.signal("handoff").write_text(f"running\t{SID}\tp-handoff\t{int(time.time())}\t\n")
+
+
+def test_a_refused_compact_is_not_typed_again_as_that_would_confirm_yours(rig):
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "7"
+    rig.start("gloss", 300000, daemon=False, session=SID)
+    cut_short_handoff(rig)
+    rig.start_daemon()
+    rig.wait_for("COMPACT_BLOCKED")
+    rig.keys("/compact", "Enter")        # refused too, and a third one 5 s after it wouldn't be
+    time.sleep(1.5)
+    rig.report(300000)
+    time.sleep(10)                       # past the back-off
+    assert rig.typed() == ["/compact", "/compact"]
+    assert not [e for e in rig.events() if e.startswith("COMPACTED")]
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["made its fork", "was refused"])
+def test_a_compact_you_typed_that_did_not_fail_is_not_followed_by_the_daemons(rig, refused):
+    no_auto_resume(rig)
+    rig.start("gloss", 300000, daemon=False, session=SID)
+    if refused:
+        cut_short_handoff(rig)
+    rig.keys("/compact", "Enter")
+    rig.wait_for("COMPACT_BLOCKED" if refused else "COMPACTED")
+    time.sleep(5)                        # from here the hook would take another one as your go-ahead
+    rig.start_daemon()
+    time.sleep(4)
+    assert rig.typed() == ["/compact"]
+
+
+def test_a_fork_you_resumed_is_not_compacted_at_the_size_of_the_session_it_replaced(rig):
+    rig.env.update(COMPACTO_POLL_SECS="2", COMPACTO_COMPACT_COOLDOWN="2")
+    # A fork shows an earlier /compact that failed, not the one that made it.
+    rig.start("gloss", 300000, daemon=False, note="\n".join([COMPACT, *drawn(FAILED)]))
+    sent = rig.signal("compacting")
+    sent.touch()
+    os.utime(sent, (time.time() - 60, time.time() - 60))
+    rig.start_daemon()
+    rig.wait_log("release")
+    rig.report(0)                        # the fork's own size comes a moment after its screen
+    time.sleep(5)
+    assert rig.typed() == []
+
+
+def test_a_compact_whose_keys_were_lost_is_typed_again_once_the_pane_reports_its_size(rig):
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "2"
+    rig.start("gloss", 300000, compact="lost,ok")
+    rig.wait_for("LOST")
+    time.sleep(5)                        # past two back-offs: it could be one that worked, scrolled off the top
+    assert rig.typed() == ["/compact"]
+    rig.report(300000)
+    assert rig.wait_typed(2)[1] == "/compact"
+
+
 def test_a_compact_tried_again_that_sticks_in_the_queue_is_not_stacked(rig):
     rig.env["COMPACTO_COMPACT_COOLDOWN"] = "2"
     rig.start("gloss", 300000, compact="fail,freeze")
     rig.wait_for("FROZEN", timeout=30)
-    time.sleep(0.5)                      # as above, for the statusline's next reading
-    rig.signal("ctx").write_text(f"{rig.target}\t300000\t300000\n")
+    time.sleep(1.1)
+    rig.report(300000)
     time.sleep(6)                        # past two more back-offs
     assert rig.typed() == ["/compact", "/compact"]
 
@@ -724,9 +880,9 @@ def test_in_an_equals_window_an_old_handoff_typed_by_hand_is_followed_by_a_fresh
     assert rig.wait_typed(3)[:3] == ["/compact-handoff", "/compact-handoff", "/compact"]
 
 
-def fail_a_compact_after_its_handoff(rig):
+def fail_a_compact_after_its_handoff(rig, window="gloss=", msgs=600000):
     rig.env["COMPACTO_COMPACT_COOLDOWN"] = "4"
-    rig.start("gloss=", 600000, compact="fail,ok", session=SID)
+    rig.start(window, msgs, compact="fail,ok", session=SID)
     rig.wait_for("COMPACT_FAILED")
     age_the_handoff(rig)
 
@@ -741,13 +897,23 @@ def test_in_an_equals_window_a_failed_compact_is_tried_again_without_another_han
 def test_in_an_equals_window_a_turn_after_a_failed_compact_brings_a_fresh_handoff(rig, turn):
     fail_a_compact_after_its_handoff(rig)
     rig.keys(turn, "Enter")
-    typed = rig.wait_typed(5)
+    typed = rig.wait_typed(5, timeout=60)
     assert typed[:5] == ["/compact-handoff", "/compact", turn, "/compact-handoff", "/compact"]
+
+
+@pytest.mark.parametrize("window", ["gloss", "gloss!", "gloss="])
+def test_another_session_you_resume_after_a_failed_compact_gets_its_own_handoff(rig, window):
+    fail_a_compact_after_its_handoff(rig, window, 900000)     # past force_handoff_at, so any window hands off
+    other = "6c2e4d3f-9e5b-4f7c-8d1e-2b3c4d5e6f70"
+    rig.transcript.with_name(f"{other}.jsonl").write_text(json.dumps(
+        {"type": "assistant", "message": {"role": "assistant", "usage": {"input_tokens": 900000}}}) + "\n")
+    rig.keys(f"/resume {other}", "Enter")
+    typed = rig.wait_typed(5, timeout=60)
+    assert typed[:5] == ["/compact-handoff", "/compact", f"/resume {other}", "/compact-handoff", "/compact"]
 
 
 def test_in_an_equals_window_a_retry_held_by_a_draft_needs_no_handoff_once_it_is_gone(rig):
     fail_a_compact_after_its_handoff(rig)
-    time.sleep(1)                        # the stand-in redraws once more, which would hide keys typed before
     rig.keys("hello")
     rig.wait_log("handoff-held")
     assert rig.typed() == ["/compact-handoff", "/compact"]
@@ -755,11 +921,16 @@ def test_in_an_equals_window_a_retry_held_by_a_draft_needs_no_handoff_once_it_is
     assert rig.wait_typed(3)[2] == "/compact"
 
 
-@pytest.mark.parametrize("window,msgs,first", [("gloss", 300000, []), ("gloss=", 600000, ["/compact-handoff"])])
-def test_a_compact_that_keeps_failing_backs_off_to_the_longer_wait(rig, window, msgs, first):
+@pytest.mark.parametrize("window,msgs,asked,first", [
+    ("gloss", 300000, False, []), ("gloss", 170000, True, []), ("gloss=", 600000, False, ["/compact-handoff"])],
+    ids=["plain window", "asked by Claude Code", "equals window"])
+def test_a_compact_that_keeps_failing_backs_off_to_the_longer_wait(rig, window, msgs, asked, first):
     rig.env.update(COMPACTO_COMPACT_COOLDOWN="2", COMPACTO_WEDGE_BACKOFF="60")
-    rig.start(window, msgs, compact="fail")
-    rig.wait_log("WEDGED", timeout=30)
+    rig.start(window, msgs, compact="fail", daemon=False)
+    if asked:
+        rig.want(msgs)
+    rig.start_daemon()
+    rig.wait_log("WEDGED", timeout=60)
     time.sleep(6)                        # past two of the shorter waits
     assert rig.typed() == first + ["/compact"] * 4
 

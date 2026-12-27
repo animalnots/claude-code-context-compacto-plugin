@@ -12,8 +12,8 @@
       exits 0 when every tool call in the session's last reply has its result, so an Esc stops only Claude's
       next request, else 1, which includes a transcript that tells nothing.
   slim_fork.py newest-prompt-id <transcript>
-      prints the prompt_id on the session's newest prompt (/compact aside) or tool result, which names the turn that
-      runs, or else the last one that ran, and exits 0, else 1, which includes a transcript that tells nothing.
+      prints the prompt_id on the session's newest prompt or tool result, which names the turn that runs, or
+      else the last one that ran, and exits 0, else 1, which includes a transcript that tells nothing.
 """
 import datetime
 import os
@@ -66,17 +66,12 @@ def no_tool_running(path):
 
 def newest_prompt_id(path):
     # Claude Code stamps each main-thread user entry, prompt or tool result, with its turn's prompt_id; replies carry
-    # none. The newest one alone decides: an older entry's id can name a turn that has ended. A /compact runs no turn,
-    # so its entries, the command and a caveat under the same id, are passed over.
-    compact_id = None
+    # none. The newest one alone decides: an older entry's id can name a turn that has ended.
     try:
         for e in rewrite_transcript.entries_from_end(path):
             if e.get("type") == "user" and not e.get("isSidechain"):
                 prompt = e.get("promptId")
-                if rewrite_transcript._text_of(e).startswith("<command-name>/compact</command-name>"):
-                    compact_id = prompt
-                elif not prompt or prompt != compact_id:
-                    return prompt if isinstance(prompt, str) and prompt else None
+                return prompt if isinstance(prompt, str) and prompt else None
     except OSError:
         pass
     return None

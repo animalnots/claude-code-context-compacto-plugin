@@ -470,13 +470,6 @@ def stamped(e, prompt):
     return dict(e, promptId=prompt)
 
 
-def compact(prompt):
-    """What a /compact Claude Code ran leaves in the transcript."""
-    return [stamped(entry("user", f"{kind}-{prompt}", None, text), prompt) for kind, text in (
-        ("caveat", "<local-command-caveat>Run directly.</local-command-caveat>"),
-        ("command", "<command-name>/compact</command-name>\n<command-message>compact</command-message>"))]
-
-
 @pytest.mark.parametrize("rows,prompt", [
     ([stamped(PROMPT, "p1"), stamped(answer("r1", "a1", "t1"), "p1"),
       stamped(entry("user", "u2", "r1", "go on"), "p2")], "p2"),
@@ -488,13 +481,8 @@ def compact(prompt):
     ([stamped(PROMPT, "")], None),
     ([stamped(PROMPT, None)], None),
     ([stamped(PROMPT, 7)], None),
-    ([stamped(PROMPT, "p1"), *compact("c1"), *compact("c2")], "p1"),
-    ([stamped(PROMPT, "p1"), *compact("c1"), stamped(entry("user", "u2", None, "go on"), "p2"), *compact("c2")], "p2"),
-    ([stamped(PROMPT, "p1"), *compact("c1"), stamped(entry("user", "u2", None, "Run /compact"), "p2")], "p2"),
-    ([stamped(PROMPT, "p1"), PROMPT, *compact(None)], None),
 ], ids=["the newest wins", "a subagent's entry", "a reply", "no user entry", "the newest has no id", "an empty id",
-        "a null id", "an id that isn't text", "two compactions", "a prompt between two compactions",
-        "a prompt about a compaction", "a compaction with no id"])
+        "a null id", "an id that isn't text"])
 def test_the_newest_user_entry_names_the_turn(tmp_path, rows, prompt):
     path = write(tmp_path, rows)
     assert slim_fork.newest_prompt_id(str(path)) == prompt

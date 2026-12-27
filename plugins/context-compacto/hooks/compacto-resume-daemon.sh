@@ -277,6 +277,17 @@ pane_idle() {
     case "$($TMUX_CMD display-message -p -t "$1" '#{pane_in_mode}' 2>/dev/null)" in [1-9]*) return 1 ;; esac
     pane_at_rest "$1"
 }
+# Whether the newest /compact on pane $1's screen failed. Only the words of its result tell: Claude Code draws "Compaction
+# blocked by PreCompact hook" under one that worked or was refused too. They're compared without spaces, as the text wraps
+# at the pane's width, and a small pane can have only its end left.
+compact_failed() {
+    $TMUX_CMD capture-pane -p -t "$1" 2>/dev/null | awk '
+        BEGIN { inside = 1 }
+        /^ *(❯ *)?\/compact[ \r]*$/ || /^ *❯ *\/compact / { inside = 1; result = ""; next }
+        inside && /^ / { gsub(/[ \r]/, ""); result = result $0; next }
+        { inside = 0 }
+        END { exit result !~ /Forknotcreated|middlekeptrawinpreview|Errorduringcompaction/ }'
+}
 pane_pending_compact() {
     # A /compact we sent can freeze in the pane's input queue: the agent goes idle
     # WITHOUT draining it, the "queued message" caption disappears, and the pane passes
@@ -287,11 +298,7 @@ pane_pending_compact() {
     # visible: each pending command renders as its own "❯ /compact" line. Whole-line
     # match so prose merely mentioning /compact can't trip it; a false positive only
     # delays a retry (wedge alert still fires), never stacks a second compact.
-    # One that ran and failed stays on screen too, its result on the next line. A queued one can
-    # have a ⎿ line there as well ("Queued · ctrl+x …"), so only a result's own words rule it out.
-    $TMUX_CMD capture-pane -p -t "$1" 2>/dev/null \
-        | awk 'NR > 1 && !/^ *⎿[^A-Za-z]*(Compaction blocked|Error during compaction)/ { print last } { last = $0 } END { print last }' \
-        | grep -qE '^\s*❯?\s*/compact\s*$'
+    ! compact_failed "$1" && $TMUX_CMD capture-pane -p -t "$1" 2>/dev/null | grep -qE '^\s*❯?\s*/compact\s*$'
 }
 # The text in the pane's input box (its "❯" line plus wrapped lines), or status 1 when no box is
 # on screen. Same box test as classify. Read as bytes in the C locale: the box starts with "❯"
@@ -483,8 +490,8 @@ file_age()   { echo $(( $(date +%s) - $(file_mtime "$1") )); }
 # Behavior 4 keeps per-pane memory indexed by pane number (%12 -> 12). It starts empty, so
 # after a daemon restart, panes that are already idle count as seen.
 PANE_STATE=(); PANE_UNSEEN=(); PANE_READ_AT=(); PANE_CONTINUED=(); PANE_QUIET=(); HANDOFF_UNHOOKED=(); HANDOFF_STALE=()
-# "=" panes handing off afresh after a stale fork was dropped. The "❯ /compact" that made the fork is still on screen
-# and mustn't hold them back.
+# "=" panes handing off afresh after a stale fork was dropped. The compaction that made the fork still
+# echoes "❯ /compact" on screen, which pane_pending_compact can't tell from a queued one.
 HANDOFF_REDO=()
 # "=" panes a scroll is holding back this poll, and those whose scroll is already in events.log.
 HANDOFF_HELD=(); HANDOFF_SCROLL_LOGGED=(); BOX_HELD_LOGGED=(); TYPE_SEEN=""
@@ -493,8 +500,8 @@ LIMIT_CHECKED=()
 # force_stop's state per pane: since when it's been due a stop, its Escs so far and the last one's time, which of its
 # log lines are written, and when the pane was last seen.
 FORCE_DUE=(); FORCE_ESCS=(); FORCE_ESC_AT=(); FORCE_NOTED=(); FORCE_SEEN=()
-# When each pane's /compact after its handoff last failed to type.
-COMPACT_UNTYPED_AT=()
+# When each pane's /compact after its handoff last failed to type, and the context size it was last typed at.
+COMPACT_UNTYPED_AT=(); COMPACT_SIZE=()
 # The daemon's own handoff -> /compact -> /resume cycle is housekeeping, not a finished turn,
 # until it types a continue that sets Claude working again.
 compaction_in_flight() {
@@ -652,12 +659,11 @@ handoff_step() {
         handoff_gate_open && handoff_at_limit "$sess" "$started" && limit_recover "$sess"
         return 0
     fi
-    # Once its /compact has failed, a handoff counts at any age, or each retry would cost a whole turn, as long as no
-    # turn has run since. One cut short with Esc fires no Stop, so that takes the transcript, read only once a /compact
-    # could go in.
+    # Once the /compact after it has failed, a handoff counts at any age, or each retry would cost a whole turn, but only
+    # while the pane's size is the one that /compact was typed at. Another size means that a turn ran, even one cut short
+    # with Esc, which fires no Stop, or that another session was resumed here.
     if [ "$st" = done ] && is_num "${ended:-}" && handoff_usable "$key" \
-        && { [ $(( $(date +%s) - ended )) -le "$HANDOFF_ADOPT" ] \
-            || { [ -s "$fc" ] && pane_idle "$ctgt" && box_free "/compact" && turn_is "$prompt"; }; }; then
+        && { [ $(( $(date +%s) - ended )) -le "$HANDOFF_ADOPT" ] || [ "${COMPACT_SIZE[$n]:-none}" = "$cctx" ]; }; then
         compact_after_handoff "$prompt"
         return 0
     fi
@@ -861,7 +867,8 @@ compact_after_handoff() {
     $TMUX_CMD send-keys -t "$ctgt" Enter
     evlog "handoff-compact $ctgt $METRIC=$val$evnote"
     [ -n "$CONTINUE_MSG" ] && : > "$SIGNAL_DIR/$key.await-continue"
-    rm -f "$cf"    # consume this reading; .compacting debounces until the fork resumes
+    # Read again: the statusline reports a turn's size a moment after the turn ends.
+    IFS=$'\t' read -r _ "COMPACT_SIZE[${cpane#%}]" _ < "$cf"
     echo "compacto-resume-daemon: auto-compact $ctgt after its handoff ($why)"
 }
 # A handoff that won't be followed by /compact. Counts toward the same wedge back-off as /compact.
@@ -956,7 +963,7 @@ while true; do
                       "$SIGNAL_DIR/$key.handoffsent" "$SIGNAL_DIR/$key.handoff" "$SIGNAL_DIR/$key.hooked" "$SIGNAL_DIR/$key.guard" "$SIGNAL_DIR/$key.compactwant" \
                       "$SIGNAL_DIR/$key.handoffspent" "$SIGNAL_DIR/$key.slim" "$SIGNAL_DIR/$key.transcript" "$SIGNAL_DIR/$key.forcenote" \
                       "$SIGNAL_DIR/$key.nohandoff" "$SIGNAL_DIR/$key.leftover" "$SIGNAL_DIR/$key.remindskip" "$SIGNAL_DIR/$key.keyscreen"
-                unset "HANDOFF_REDO[${cpane#%}]" "COMPACT_UNTYPED_AT[${cpane#%}]" "BOX_HELD_LOGGED[${cpane#%}]" "FORCE_SEEN[${cpane#%}]"
+                unset "HANDOFF_REDO[${cpane#%}]" "COMPACT_UNTYPED_AT[${cpane#%}]" "COMPACT_SIZE[${cpane#%}]" "BOX_HELD_LOGGED[${cpane#%}]" "FORCE_SEEN[${cpane#%}]"
                 force_stop_reset "${cpane#%}"
                 continue
             fi
@@ -1052,7 +1059,10 @@ while true; do
                 # its input so /compact can't run). Past MAX_FAILS, stop probing every COOLDOWN
                 # — stretch to WEDGE_BACKOFF so we're not shoving /compact into a stuck pane.
                 gate="$COOLDOWN"; [ "$n" -ge "$MAX_FAILS" ] && gate="$WEDGE_BACKOFF"
-                if [ "$(file_age "$cm")" -gt "$gate" ] && pane_idle "$ctgt" && ! pane_pending_compact "$ctgt"; then
+                # With no /compact on screen, it counts as failed only once the pane has reported its size again: the result of
+                # one that worked can push its line off the top, and with auto-resume off the pane then stays at its old size.
+                if [ "$(file_age "$cm")" -gt "$gate" ] && pane_idle "$ctgt" \
+                    && { compact_failed "$ctgt" || { [ "$cf" -nt "$cm" ] && ! pane_pending_compact "$ctgt"; }; }; then
                     rm -f "$cm"
                     n=$((n + 1)); echo "$n" > "$fc"
                     if [ "$n" -eq "$MAX_FAILS" ]; then
@@ -1066,8 +1076,10 @@ while true; do
                     fi
                 else
                     [ -n "$DEBUG" ] && echo "compacto-resume-daemon[dbg]: suppress $ctgt val=$val — compaction in flight/queued ($(file_age "$cm")s, fails=$n)" >&2
-                    continue
                 fi
+                # The next poll types it, at the size the pane reports by then: a fork you just resumed can show an older,
+                # failed /compact before it reports its own size.
+                continue
             fi
             if [ "$handoff" = 1 ]; then
                 handoff_step
@@ -1088,7 +1100,7 @@ while true; do
             # Belt-and-braces independent of marker state: if a /compact is already visibly
             # queued in this pane, another one can only stack behind it. Not for one Claude Code
             # asked for: it can follow the last compaction closely, whose own "❯ /compact" line is
-            # then still on screen.
+            # then still on screen, and this can't tell that line from a queued one.
             if [ "$want" = 0 ] && pane_pending_compact "$ctgt"; then
                 [ -n "$DEBUG" ] && echo "compacto-resume-daemon[dbg]: skip $ctgt val=$val — a /compact is already queued in the pane" >&2
                 continue
@@ -1102,9 +1114,8 @@ while true; do
             $TMUX_CMD send-keys -t "$ctgt" "/compact" Enter
             evlog "fire $ctgt $METRIC=$val$asked"
             if [ "$want" = 1 ]; then echo "$cctx" > "$cm"; else : > "$cm"; fi
-            : > "$la"; rm -f "$cw" "$SIGNAL_DIR/$key.slim"; unset "PANE_CONTINUED[${cpane#%}]"
+            : > "$la"; rm -f "$SIGNAL_DIR/$key.slim"; unset "PANE_CONTINUED[${cpane#%}]"
             [ -n "$CONTINUE_MSG" ] && : > "$SIGNAL_DIR/$key.await-continue"
-            rm -f "$cf"    # consume this reading; .compacting debounces until the fork resumes
             echo "compacto-resume-daemon: auto-compact $ctgt ($METRIC=$val${asked:- >= $THRESH})"
         done
     fi
@@ -1180,7 +1191,8 @@ while true; do
         # .compacting behavior 2 left after firing on one). Elsewhere it would re-type
         # /resume every RESUME_RETRY_SECS until RESUME_GIVEUP, now that THRESH has a default.
         sized=0; { [ -e "$SIGNAL_DIR/$key.ctx" ] || [ -e "$SIGNAL_DIR/$key.compacting" ]; } && sized=1
-        rm -f "$SIGNAL_DIR/$key.ctx"; : > "$SIGNAL_DIR/$key.lastauto"
+        # If Claude Code's request were kept, a fork no smaller than it would be compacted again and again.
+        rm -f "$SIGNAL_DIR/$key.ctx" "$SIGNAL_DIR/$key.compactwant"; : > "$SIGNAL_DIR/$key.lastauto"
         # Arm confirmation/retry (behavior 1b) so a resume the agent ate gets re-sent until
         # it actually lands. Only when threshold-compact is active — that's the sole path
         # that can tell "landed" from "not" by watching the size fall back under THRESH.
