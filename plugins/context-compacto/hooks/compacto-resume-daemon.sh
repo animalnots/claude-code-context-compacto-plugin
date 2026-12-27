@@ -1113,7 +1113,8 @@ while true; do
             keep_screen "$ctgt" "$key"
             $TMUX_CMD send-keys -t "$ctgt" "/compact" Enter
             evlog "fire $ctgt $METRIC=$val$asked"
-            if [ "$want" = 1 ]; then echo "$cctx" > "$cm"; else : > "$cm"; fi
+            # The request stays for a retry, but at this size, so a session that has shrunk since isn't typed at again.
+            if [ "$want" = 1 ]; then echo "$cctx" > "$cm"; echo "$cctx" > "$cw"; else : > "$cm"; fi
             : > "$la"; rm -f "$SIGNAL_DIR/$key.slim"; unset "PANE_CONTINUED[${cpane#%}]"
             [ -n "$CONTINUE_MSG" ] && : > "$SIGNAL_DIR/$key.await-continue"
             echo "compacto-resume-daemon: auto-compact $ctgt ($METRIC=$val${asked:- >= $THRESH})"

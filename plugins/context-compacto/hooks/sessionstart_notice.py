@@ -14,6 +14,10 @@ daemon's own lock and respawns it when dead — announcing the restart, so death
 are visible instead of silent. Only where the daemon can run at all: inside
 tmux, or inside psmux on Windows with Git Bash installed.
 
+On /resume and /clear it drops what the pane's last session left for the daemon,
+its size (<key>.ctx) and a compaction Claude Code asked for there
+(<key>.compactwant), or the daemon could compact this session for that one.
+
 It is intentionally bulletproof: stdin is drained, every error is swallowed, and
 it always exits 0, so it can never disrupt session start.
 """
@@ -24,9 +28,16 @@ import shutil
 import subprocess
 import sys
 
-# Drain the SessionStart payload on stdin (unused) so the CLI never blocks.
+# A typed /resume runs the new session's status line only after this hook, so the size dropped is the old one's. /clear and
+# `claude --resume` don't wait: if this drops the new one's instead, the daemon waits until the status line runs again.
+# Not on startup: a `claude -p` that Claude runs from its shell starts in the pane too, whose size is still right.
 try:
-    sys.stdin.read()
+    payload = json.loads(sys.stdin.read())
+    import handoff
+    key = handoff.pane_key()
+    if key and payload.get("source") in ("resume", "clear"):
+        for name in ("ctx", "compactwant"):
+            (handoff.signal_dir() / f"{key}.{name}").unlink(missing_ok=True)
 except Exception:
     pass
 

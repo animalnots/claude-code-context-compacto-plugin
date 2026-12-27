@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from conftest import run_hook
+from conftest import HOOKS, run_hook
 
 S1, S2 = "11111111-aaaa-4bbb-8ccc-000000000001", "22222222-aaaa-4bbb-8ccc-000000000002"
 P1, P2 = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
@@ -212,6 +212,67 @@ def test_the_readme_statusline_export_writes_the_size_under_the_key_the_hooks_us
 def test_malformed_input_never_fails_the_hook(env, raw):
     r = run_hook("handoff.py", raw, env)
     assert r.returncode == 0 and r.stdout == ""
+
+
+DROPPED = {"ctx", "compactwant"}
+
+
+def opening(source):
+    return {"hook_event_name": "SessionStart", "session_id": S2, "transcript_path": "/p/s2.jsonl", "source": source}
+
+
+@pytest.fixture
+def panes(env, tmp_path):
+    """Files of pane 7 on every server and of pane 8, for the SessionStart hook. Its bash only notes the script it's given,
+    so no daemon starts."""
+    signals(env).mkdir()
+    for key in {key for _, key in SERVERS.values()} | {"8", ""}:
+        for name in DROPPED | {"compacting", "handoff", "hooked"}:
+            (signals(env) / f"{key}.{name}").write_text("x\n")
+    for name, does in (("bash", f"echo \"$1\" > '{tmp_path}/started'"), ("tmux", ":")):
+        stub = tmp_path / "bin" / name
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_text(f"#!/bin/sh\n{does}\n")
+        stub.chmod(0o755)
+    env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
+    return lambda: {f.name for f in signals(env).iterdir()} - {"daemon.log"}
+
+
+@pytest.mark.parametrize("source", ["resume", "clear"])
+@pytest.mark.parametrize("tmux,key", SERVERS.values(), ids=SERVERS.keys())
+def test_another_session_in_a_pane_drops_the_size_and_request_of_the_last_one_there(env, panes, tmux, key, source):
+    if tmux:
+        env["TMUX"] = tmux
+    before = panes()
+    assert run_hook("sessionstart_notice.py", opening(source), env).returncode == 0
+    assert before - panes() == {f"{key}.{name}" for name in DROPPED}
+
+
+def test_another_session_drops_a_request_left_where_no_size_is(env, panes):
+    (signals(env) / "7.ctx").unlink()
+    run_hook("sessionstart_notice.py", opening("resume"), env)
+    assert "7.compactwant" not in panes()
+
+
+def test_outside_tmux_another_session_drops_nothing(env, panes):
+    del env["TMUX_PANE"]
+    before = panes()
+    assert run_hook("sessionstart_notice.py", opening("resume"), env).returncode == 0
+    assert panes() == before
+
+
+@pytest.mark.parametrize("payload", ["", "not json", "[]", "{}", opening("startup"), opening("compact"), opening(["resume"])],
+                         ids=["empty", "not json", "a list", "no source", "startup", "compact", "a source that is a list"])
+def test_any_other_session_start_drops_nothing_and_still_starts_the_daemon(env, panes, tmp_path, payload):
+    env["TMUX"] = "/private/tmp/tmux-501/default,4321,0"
+    before, started = panes(), tmp_path / "started"
+    r = run_hook("sessionstart_notice.py", payload, env)
+    assert r.returncode == 0 and r.stderr == ""
+    assert panes() == before
+    end = time.time() + 10
+    while not (started.exists() and started.read_text()) and time.time() < end:
+        time.sleep(0.05)
+    assert started.read_text() == f"{HOOKS / 'compacto-resume-daemon.sh'}\n"
 
 
 def test_claude_running_the_handoff_skill_itself_records_running(env):

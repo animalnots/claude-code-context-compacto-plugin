@@ -14,6 +14,7 @@ import subprocess
 import sys
 import termios
 import textwrap
+import threading
 import time
 import uuid
 
@@ -43,8 +44,11 @@ ap.add_argument("--resume", default="ok")
 # turn), or lost (its keys vanish, so nothing shows it).
 ap.add_argument("--compact", default="ok")
 ap.add_argument("--hooked", action="store_true", help="this session runs the plugin's Stop hook")
-ap.add_argument("--old-hooks", action="store_true", help="its Stop hook stamps the session but not the turn")
+ap.add_argument("--old-hooks", action="store_true", help="its hooks are an older plugin's: Stop stamps the session but not "
+                "the turn, and SessionStart leaves the pane's files alone")
 ap.add_argument("--no-ctx", action="store_true", help="this session's statusline doesn't export its size")
+ap.add_argument("--statusline", default="0", help="seconds each run of the statusline command takes, comma-separated in "
+                "order, the last repeating")
 ap.add_argument("--done-for", default="3s", help="how long the finished turn's status line says it took")
 ap.add_argument("--dialog", action="store_true", help="a question dialog stands where the input box would be")
 ap.add_argument("--suggest", default="", help="the prompt Claude Code suggests next, shown in the idle box with its "
@@ -87,6 +91,7 @@ scenarios = args.handoff.split(",")
 resumes = args.resume.split(",")
 compacts = args.compact.split(",")
 limits = args.limit.split(",")
+statuslines = [float(s) for s in args.statusline.split(",")]
 echo_delays = [float(d) for d in args.echo_after.split(",")]
 # With a delay the fake reads the keys itself, and its box draws "shown", the part of the typed line on screen so far.
 raw = any(echo_delays) or args.raw or bool(args.turn)
@@ -97,8 +102,11 @@ queued = args.queued
 transcript = pathlib.Path(args.transcript)
 short = pathlib.Path(args.log).with_name("precompact.jsonl")
 short.write_text('{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n')
-# Lines of the conversation still on screen. A /compact that ran stays there, as in a resumed fork.
+# Lines of the conversation still on screen, a /compact that ran included.
 history = [args.note] if args.note else []
+# What /resume brings back, by session id: the screen, msgs and ctx of a session left here, or of a fork made here. A fork
+# holds the conversation up to its own /compact, so that one isn't on its screen, but an older one is.
+resumable = {}
 # The hook blocks every /compact, so Claude Code draws the first line under each; only the hook's words after it tell
 # how it went.
 BLOCKED = 'Compaction blocked by PreCompact hook: [python "${CLAUDE_PLUGIN_ROOT}/hooks/precompact.py"]: '
@@ -144,6 +152,7 @@ def report_size(grown=0):
     hook blocked."""
     global msgs, ctx
     msgs, ctx = msgs + grown, ctx + grown
+    time.sleep(next_of(statuslines))
     if not args.no_ctx:
         (signals / f"{key}.ctx").write_text(f"{pane}\t{ctx}\t{msgs}{line_end}")
 
@@ -335,6 +344,7 @@ def compact(command, fails):
         said, outcome = FAILED, "COMPACT_FAILED"
     else:
         fork = str(uuid.uuid4())
+        resumable[fork] = history[:-1], 1000, 1000
         said, outcome = WORKED.format(fork), f"COMPACTED {fork}"
         if "auto_resume=1" in (pathlib.Path.home() / ".claude" / "precompact.conf").read_text():
             (signals / f"{key}.resume").write_text(f"{pane}\t{fork}{line_end}")
@@ -345,13 +355,28 @@ def compact(command, fails):
     log(outcome)
 
 
-def reopen(path):
-    """Another session of this project, opened at the size its last reply left; a slim copy's replies hold none."""
+def reopen(resumed):
+    """The session a /resume names. One that wasn't opened here has the size its last reply left; a slim copy's replies hold
+    none."""
     global session, transcript, msgs, ctx
-    session, transcript = path.stem, path
-    history.clear()
-    replies = [e["message"] for e in map(json.loads, path.read_text().splitlines()) if e.get("type") == "assistant"]
-    msgs = ctx = replies[-1].get("usage", {}).get("input_tokens", 0) if replies else 0
+    resumable[session] = history[:], msgs, ctx
+    session, path = resumed, transcript.with_name(f"{resumed}.jsonl")
+    if path.exists():
+        transcript = path
+    if resumed in resumable:
+        history[:], msgs, ctx = resumable[resumed]
+    elif path.exists():
+        history.clear()
+        replies = [e["message"] for e in map(json.loads, path.read_text().splitlines()) if e.get("type") == "assistant"]
+        msgs = ctx = replies[-1].get("usage", {}).get("input_tokens", 0) if replies else 0
+    else:
+        msgs = ctx = 1000
+
+
+def session_start(source):
+    if not args.old_hooks:
+        hook("sessionstart_notice.py", {"hook_event_name": "SessionStart", "session_id": session,
+                                        "transcript_path": str(transcript), "source": source})
 
 
 def typed_lines():
@@ -427,15 +452,23 @@ for line in typed_lines():
             turn_over()
             log("ATE_RESUME")
         else:
+            render(True)      # until the SessionStart hooks are done, still over the old session's screen
             time.sleep(0.3)   # loading the fork, so its size lands after the daemon drops the old one
-            path = transcript.parent / f"{cmd.split(None, 1)[1]}.jsonl"
-            if path.exists():
-                reopen(path)
-            else:
-                session, msgs, ctx = str(uuid.uuid4()), 1000, 1000
+            reopen(cmd.split(None, 1)[1])
+            session_start("resume")
             at_limit = next_of(limits) == "yes"
             render(False)
             report_size()
+    elif cmd == "/clear":
+        resumable[session] = history[:], msgs, ctx
+        session, msgs, ctx, at_limit = str(uuid.uuid4()), 0, 0, False
+        history.clear()
+        render(False)
+        starting = threading.Thread(target=session_start, args=("clear",))
+        starting.start()
+        time.sleep(0.25)      # the statusline runs this soon after /clear, whether that hook is done or not
+        report_size()
+        starting.join()
     elif cmd.startswith("/"):
         handoff(cmd[1:])
     else:

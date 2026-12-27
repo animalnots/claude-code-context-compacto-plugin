@@ -6,6 +6,7 @@ import pty
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -55,7 +56,7 @@ class Rig:
               compact="ok", old_hooks=False, done_for="3s", dialog=False, context=None, limit="no", suggest="",
               echo_after="0", faint_rule=False, blurred=False, session=None, raw=False, turn=0, tool=0,
               turn_skill=False, turn_dialog=False, queued="", deaf=False, stale_dialog=False, compacting="",
-              note="", permission=False, turn_prompt="", size=(120, 30)):
+              note="", permission=False, turn_prompt="", size=(120, 30), statusline="0"):
         if session:
             # Where Claude Code keeps it, so the daemon can find it from the session id alone.
             moved = self.home / ".claude" / "projects" / "-w" / f"{session}.jsonl"
@@ -65,7 +66,8 @@ class Rig:
         cmd = [sys.executable, str(FAKE), "--log", str(self.log), "--transcript", str(self.transcript),
                "--msgs", str(msgs), "--handoff", handoff, "--resume", resume, "--compact", compact,
                "--done-for", done_for, "--limit", limit, "--suggest", suggest, "--echo-after", echo_after,
-               "--turn", str(turn), "--tool", str(tool), "--queued", queued, "--note", note] \
+               "--turn", str(turn), "--tool", str(tool), "--queued", queued, "--note", note,
+               "--statusline", statusline] \
             + (["--hooked"] if hooked else []) + ([] if ctx else ["--no-ctx"]) \
             + (["--old-hooks"] if old_hooks else []) + (["--dialog"] if dialog else []) \
             + (["--faint-rule"] if faint_rule else []) + (["--blurred"] if blurred else []) \
@@ -222,14 +224,32 @@ class Rig:
         p.write_text(f"{self.target}\t{fork}" + (f"\t{self.tag}" if self.tag else "") + "\n")
         os.utime(p, (time.time() - age, time.time() - age))
 
+    def made(self):
+        """The fork the last /compact made."""
+        return [e for e in self.events() if e.startswith("COMPACTED ")][-1].split()[1]
+
     def stop(self):
+        # Before the daemon, as the stand-in's SessionStart hook starts another one when none is alive.
+        subprocess.run(self.tmux + ["kill-server"], capture_output=True)
         if self.daemon:
             self.daemon.terminate()
             self.daemon.wait(timeout=10)
-        subprocess.run(self.tmux + ["kill-server"], capture_output=True)
         for client in self.clients:
             client.wait(timeout=10)
         shutil.rmtree(self.sockets, ignore_errors=True)
+        self.stop_hooks_daemon()
+
+    def stop_hooks_daemon(self):
+        """Ends a daemon that the SessionStart hook started, the one still holding the lock."""
+        lock = self.signals / ".daemon.lock"
+        pid = (lock / "pid").read_text().strip() if (lock / "pid").exists() else "0"
+        if str(DAEMON) not in subprocess.run(["ps", "-p", pid, "-o", "command="], capture_output=True, text=True).stdout:
+            return
+        os.kill(int(pid), signal.SIGTERM)
+        end = time.time() + 10
+        while lock.exists() and time.time() < end:
+            time.sleep(0.05)
+        assert not lock.exists()
 
 
 @pytest.fixture
@@ -481,8 +501,12 @@ def test_claude_codes_own_compaction_mid_turn_runs_at_the_next_idle_prompt(rig):
     assert not rig.signal("compactwant").exists()
 
 
-def test_a_fork_no_smaller_than_claude_codes_request_is_not_compacted_again(rig):
-    rig.start("gloss", 100000, daemon=False)
+# A session older than the plugin's SessionStart hook leaves the request where it is.
+@pytest.mark.parametrize("msgs,old_hooks", [(100000, False), (1000, True)],
+                         ids=["smaller than the session was", "as big as the session was, older hooks"])
+def test_a_fork_no_smaller_than_claude_codes_request_is_not_compacted_again(rig, msgs, old_hooks):
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "2"
+    rig.start("gloss", msgs, daemon=False, old_hooks=old_hooks)
     rig.want(1000)                       # the size the stand-in's forks report
     rig.start_daemon()
     rig.wait_log("resume-confirmed")
@@ -660,10 +684,10 @@ def test_in_an_equals_window_a_fork_from_before_a_handoff_is_compacted_afresh_af
 
 
 def test_a_compaction_asked_for_soon_after_the_last_one_is_not_held_by_its_line_on_screen(rig):
-    rig.start("gloss", 100000, daemon=False)
+    rig.start("gloss", 100000, daemon=False, note="\n".join([COMPACT, *drawn(WORKED)]))
     rig.want(100000)
     rig.start_daemon()
-    rig.wait_for("TYPED /resume ")       # the fork shows that "❯ /compact" in its tail
+    rig.wait_for("TYPED /resume ")       # the fork still shows that older "❯ /compact"
     time.sleep(2)                        # past the re-arm grace, as a fork that grows back takes far longer
     rig.want(1000)
     typed = rig.wait_typed(4)
@@ -680,6 +704,22 @@ def test_a_compaction_asked_for_again_while_the_last_one_is_stuck_in_the_queue_i
     rig.want(100000)                     # Claude Code asked again, in a turn the stuck /compact waited behind
     time.sleep(4)                        # past the re-arm grace and the floor between compactions
     assert rig.typed() == ["/compact"]
+
+
+@pytest.mark.parametrize("plays", ["freeze", "ok"], ids=["stuck in the queue", "made its fork"])
+@pytest.mark.parametrize("again", [False, True], ids=["asked once", "asked again since"])
+def test_a_compaction_asked_for_is_typed_again_after_a_small_drop_only_if_asked_again(rig, plays, again):
+    no_auto_resume(rig)
+    rig.start("gloss", 100000, daemon=False, compact=plays)
+    rig.want(90000)                      # asked for at 90k, in a turn that went on to 100k
+    rig.start_daemon()
+    rig.wait_for("FROZEN" if plays == "freeze" else "COMPACTED")
+    time.sleep(1)                        # the daemon has noted the size it typed at by then
+    if again:
+        rig.want(95000)
+    rig.report(95000)
+    time.sleep(6)                        # past the re-arm grace and the floor between compactions
+    assert rig.typed() == ["/compact"] * (2 if again else 1)
 
 
 COMPACT = "❯ /compact"
@@ -844,13 +884,107 @@ def test_a_fork_you_resumed_is_not_compacted_at_the_size_of_the_session_it_repla
     assert rig.typed() == []
 
 
-def test_a_compact_whose_keys_were_lost_is_typed_again_once_the_pane_reports_its_size(rig):
+def another_session(rig, size):
+    """The id of a session of this project that its last reply left at this size."""
+    other = "6c2e4d3f-9e5b-4f7c-8d1e-2b3c4d5e6f70"
+    rig.transcript.with_name(f"{other}.jsonl").write_text(json.dumps(
+        {"type": "assistant", "message": {"role": "assistant", "usage": {"input_tokens": size}}}) + "\n")
+    return other
+
+
+def open_session(rig, command, size):
+    """Types the command that opens another session, and gives the daemon time to act on the size it then reports."""
+    rig.keys(command, "Enter")
+    end = time.time() + 15
+    while not (rig.signal("ctx").exists() and f"\t{size}\t" in rig.signal("ctx").read_text()) and time.time() < end:
+        time.sleep(0.1)
+    time.sleep(2)
+
+
+# What each run of the status line takes once another session is opened.
+statusline = pytest.mark.parametrize("secs", ["0", "3"], ids=["fast status line", "slow status line"])
+
+
+@statusline
+@pytest.mark.parametrize("msgs,first", [(300000, []), (900000, ["/compact-handoff"])],
+                         ids=["plain window", "past force_handoff_at"])
+def test_a_fork_you_resume_is_not_compacted_for_an_older_compact_on_its_screen_that_failed(rig, msgs, first, secs):
+    no_auto_resume(rig)
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "4"
+    rig.start("gloss", msgs, compact="fail,ok", statusline=",".join(["0"] * (1 + len(first)) + [secs]))
+    rig.wait_for("COMPACT_FAILED")
+    rig.keys("/compact", "Enter")
+    rig.wait_for("COMPACTED")
+    fork = rig.made()
+    time.sleep(5)                        # past the back-off
+    open_session(rig, f"/resume {fork}", 1000)
+    assert COMPACT in rig.screen()
+    assert rig.typed() == [*first, "/compact", "/compact", f"/resume {fork}"]
+
+
+@statusline
+@pytest.mark.parametrize("asked", [False, True], ids=["over the threshold", "asked by Claude Code"])
+@pytest.mark.parametrize("cleared", [False, True], ids=["another session", "cleared"])
+def test_a_session_you_open_is_not_compacted_for_the_one_before_it(rig, cleared, asked, secs):
+    no_auto_resume(rig)
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "3"
+    msgs = 100000 if asked else 300000
+    rig.start("gloss", msgs, daemon=False, statusline=f"0,{secs}")
+    if asked:
+        rig.want(msgs)
+    rig.start_daemon()
+    rig.wait_for("COMPACTED")
+    time.sleep(1.1)
+    rig.report(msgs)                     # newer than the /compact, as after a turn
+    time.sleep(3.5)                      # past the back-off
+    # The other session is over the size Claude Code asked at, and under the threshold.
+    command, size = ("/clear", 0) if cleared else (f"/resume {another_session(rig, 150000)}", 150000)
+    open_session(rig, command, size)
+    assert rig.typed() == ["/compact", command]
+
+
+@statusline
+def test_a_session_you_go_back_to_gets_its_own_handoff_not_the_one_of_the_session_you_left(rig, secs):
+    no_auto_resume(rig)
+    fail_a_compact_after_its_handoff(rig, "gloss", 900000, statusline=f"0,0,0,0,{secs}")
+    other = another_session(rig, 950000)
+    rig.keys(f"/resume {other}", "Enter")
+    rig.wait_for("COMPACTED", timeout=60)
+    age_the_handoff(rig)
+    time.sleep(5.5)                      # past the back-off
+    rig.keys(f"/resume {SID}", "Enter")
+    typed = rig.wait_typed(8, timeout=60)
+    assert typed[:8] == ["/compact-handoff", "/compact", f"/resume {other}", "/compact-handoff", "/compact",
+                         f"/resume {SID}", "/compact-handoff", "/compact"]
+
+
+def test_a_failed_compact_is_still_tried_again_and_its_fork_resumed_once_with_a_slow_status_line(rig):
+    rig.env["COMPACTO_COMPACT_COOLDOWN"] = "3"
+    rig.start("gloss", 300000, compact="fail,ok", statusline="0,3")
+    rig.wait_log("resume-confirmed", timeout=30)
+    time.sleep(3)
+    assert rig.typed() == ["/compact", "/compact", f"/resume {rig.made()}"]
+
+
+def test_resuming_a_session_starts_the_daemon_where_none_runs(rig):
+    rig.start("gloss", 300000, daemon=False)
+    rig.keys(f"/resume {another_session(rig, 300000)}", "Enter")
+    typed = rig.wait_typed(3)
+    assert typed[1] == "/compact" and typed[2].startswith("/resume ")
+
+
+@pytest.mark.parametrize("asked", [False, True], ids=["over the threshold", "asked by Claude Code"])
+def test_a_compact_whose_keys_were_lost_is_typed_again_once_the_pane_reports_its_size(rig, asked):
     rig.env["COMPACTO_COMPACT_COOLDOWN"] = "2"
-    rig.start("gloss", 300000, compact="lost,ok")
+    msgs = 100000 if asked else 300000
+    rig.start("gloss", msgs, daemon=False, compact="lost,ok")
+    if asked:
+        rig.want(msgs)
+    rig.start_daemon()
     rig.wait_for("LOST")
     time.sleep(5)                        # past two back-offs: it could be one that worked, scrolled off the top
     assert rig.typed() == ["/compact"]
-    rig.report(300000)
+    rig.report(msgs)
     assert rig.wait_typed(2)[1] == "/compact"
 
 
@@ -880,9 +1014,9 @@ def test_in_an_equals_window_an_old_handoff_typed_by_hand_is_followed_by_a_fresh
     assert rig.wait_typed(3)[:3] == ["/compact-handoff", "/compact-handoff", "/compact"]
 
 
-def fail_a_compact_after_its_handoff(rig, window="gloss=", msgs=600000):
+def fail_a_compact_after_its_handoff(rig, window="gloss=", msgs=600000, statusline="0"):
     rig.env["COMPACTO_COMPACT_COOLDOWN"] = "4"
-    rig.start(window, msgs, compact="fail,ok", session=SID)
+    rig.start(window, msgs, compact="fail,ok", session=SID, statusline=statusline)
     rig.wait_for("COMPACT_FAILED")
     age_the_handoff(rig)
 
@@ -904,9 +1038,7 @@ def test_in_an_equals_window_a_turn_after_a_failed_compact_brings_a_fresh_handof
 @pytest.mark.parametrize("window", ["gloss", "gloss!", "gloss="])
 def test_another_session_you_resume_after_a_failed_compact_gets_its_own_handoff(rig, window):
     fail_a_compact_after_its_handoff(rig, window, 900000)     # past force_handoff_at, so any window hands off
-    other = "6c2e4d3f-9e5b-4f7c-8d1e-2b3c4d5e6f70"
-    rig.transcript.with_name(f"{other}.jsonl").write_text(json.dumps(
-        {"type": "assistant", "message": {"role": "assistant", "usage": {"input_tokens": 900000}}}) + "\n")
+    other = another_session(rig, 900000)
     rig.keys(f"/resume {other}", "Enter")
     typed = rig.wait_typed(5, timeout=60)
     assert typed[:5] == ["/compact-handoff", "/compact", f"/resume {other}", "/compact-handoff", "/compact"]
