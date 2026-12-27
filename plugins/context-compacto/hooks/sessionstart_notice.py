@@ -16,7 +16,8 @@ tmux, or inside psmux on Windows with Git Bash installed.
 
 On /resume and /clear it drops what the pane's last session left for the daemon,
 its size (<key>.ctx) and a compaction Claude Code asked for there
-(<key>.compactwant), or the daemon could compact this session for that one.
+(<key>.compactwant), or the daemon could compact this session for that one. When
+the daemon typed the /resume (<key>.resumewant), it has dropped both itself.
 
 It is intentionally bulletproof: stdin is drained, every error is swallowed, and
 it always exits 0, so it can never disrupt session start.
@@ -28,14 +29,19 @@ import shutil
 import subprocess
 import sys
 
-# A typed /resume runs the new session's status line only after this hook, so the size dropped is the old one's. /clear and
-# `claude --resume` don't wait: if this drops the new one's instead, the daemon waits until the status line runs again.
-# Not on startup: a `claude -p` that Claude runs from its shell starts in the pane too, whose size is still right.
+# A typed /resume runs the new session's status line only after this hook, but the old session's can still run after it too,
+# and then the old size is back. /clear and `claude --resume` don't wait: if this drops the new one's instead, the daemon
+# waits until the status line runs again.
 try:
     payload = json.loads(sys.stdin.read())
     import handoff
     key = handoff.pane_key()
-    if key and payload.get("source") in ("resume", "clear"):
+    # A `claude -p` (sdk-cli) or Agent SDK session (sdk-py, sdk-ts) runs beside the one on screen, whose size is still right.
+    # The daemon can type its own /resume (.resumewant) again when the fork is already open. That runs this hook again but
+    # not the status line, so a size dropped then would be missing until the next reply.
+    on_screen = not os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+    if (key and on_screen and payload.get("source") in ("resume", "clear")
+            and not (handoff.signal_dir() / f"{key}.resumewant").exists()):
         for name in ("ctx", "compactwant"):
             (handoff.signal_dir() / f"{key}.{name}").unlink(missing_ok=True)
 except Exception:

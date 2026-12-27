@@ -47,8 +47,8 @@ ap.add_argument("--hooked", action="store_true", help="this session runs the plu
 ap.add_argument("--old-hooks", action="store_true", help="its hooks are an older plugin's: Stop stamps the session but not "
                 "the turn, and SessionStart leaves the pane's files alone")
 ap.add_argument("--no-ctx", action="store_true", help="this session's statusline doesn't export its size")
-ap.add_argument("--statusline", default="0", help="seconds each run of the statusline command takes, comma-separated in "
-                "order, the last repeating")
+ap.add_argument("--statusline", default="0", help="seconds each run of the statusline command takes, or typed (it ends "
+                "once more keys are typed), comma-separated in order, the last repeating")
 ap.add_argument("--done-for", default="3s", help="how long the finished turn's status line says it took")
 ap.add_argument("--dialog", action="store_true", help="a question dialog stands where the input box would be")
 ap.add_argument("--suggest", default="", help="the prompt Claude Code suggests next, shown in the idle box with its "
@@ -91,7 +91,7 @@ scenarios = args.handoff.split(",")
 resumes = args.resume.split(",")
 compacts = args.compact.split(",")
 limits = args.limit.split(",")
-statuslines = [float(s) for s in args.statusline.split(",")]
+statuslines = args.statusline.split(",")
 echo_delays = [float(d) for d in args.echo_after.split(",")]
 # With a delay the fake reads the keys itself, and its box draws "shown", the part of the typed line on screen so far.
 raw = any(echo_delays) or args.raw or bool(args.turn)
@@ -149,10 +149,14 @@ def render(busy):
 
 def report_size(grown=0):
     """The statusline command, which Claude Code runs for a session just opened and after a reply, not after a /compact the
-    hook blocked."""
+    hook blocked or a /resume of the session already open."""
     global msgs, ctx
     msgs, ctx = msgs + grown, ctx + grown
-    time.sleep(next_of(statuslines))
+    takes = next_of(statuslines)
+    if takes == "typed":
+        select.select([sys.stdin], [], [])
+    else:
+        time.sleep(float(takes))
     if not args.no_ctx:
         (signals / f"{key}.ctx").write_text(f"{pane}\t{ctx}\t{msgs}{line_end}")
 
@@ -454,11 +458,13 @@ for line in typed_lines():
         else:
             render(True)      # until the SessionStart hooks are done, still over the old session's screen
             time.sleep(0.3)   # loading the fork, so its size lands after the daemon drops the old one
+            left = session
             reopen(cmd.split(None, 1)[1])
             session_start("resume")
             at_limit = next_of(limits) == "yes"
             render(False)
-            report_size()
+            if session != left:
+                report_size()
     elif cmd == "/clear":
         resumable[session] = history[:], msgs, ctx
         session, msgs, ctx, at_limit = str(uuid.uuid4()), 0, 0, False

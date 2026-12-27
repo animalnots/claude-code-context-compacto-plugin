@@ -41,7 +41,7 @@ class Rig:
         self.transcript.write_text('{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n')
         self.daemon_out = tmp_path / "daemon.out"
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("COMPACTO_", "PRECOMPACT_", "TMUX")) and k != "CLAUDE_CONFIG_DIR"}
+                    if not k.startswith(("COMPACTO_", "PRECOMPACT_", "TMUX", "CLAUDE_"))}
         self.env.update(HOME=str(self.home), COMPACTO_SIGNAL_DIR=str(self.signals),
                         COMPACTO_TMUX=" ".join(self.tmux), CLAUDE_PROJECT_DIR=str(tmp_path / "proj"),
                         COMPACTO_POLL_SECS="0.2", COMPACTO_CONTINUE_SETTLE="1",
@@ -964,6 +964,14 @@ def test_a_failed_compact_is_still_tried_again_and_its_fork_resumed_once_with_a_
     rig.wait_log("resume-confirmed", timeout=30)
     time.sleep(3)
     assert rig.typed() == ["/compact", "/compact", f"/resume {rig.made()}"]
+
+
+def test_a_fork_whose_size_comes_in_just_as_its_resume_is_typed_again_is_not_resumed_a_third_time(rig):
+    # A poll longer than the second /resume takes, so the daemon looks for the size only once that one's hook has run.
+    rig.env.update(COMPACTO_POLL_SECS="3", COMPACTO_RESUME_RETRY_SECS="2", COMPACTO_RESUME_GIVEUP="12")
+    rig.start("gloss", 300000, statusline="0,typed")
+    rig.wait_log("resume-confirmed", timeout=30)
+    assert rig.typed() == ["/compact"] + [f"/resume {rig.made()}"] * 2
 
 
 def test_resuming_a_session_starts_the_daemon_where_none_runs(rig):

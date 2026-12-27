@@ -248,6 +248,31 @@ def test_another_session_in_a_pane_drops_the_size_and_request_of_the_last_one_th
     assert before - panes() == {f"{key}.{name}" for name in DROPPED}
 
 
+@pytest.mark.parametrize("tmux,key", SERVERS.values(), ids=SERVERS.keys())
+def test_while_the_daemon_confirms_its_own_resume_in_a_pane_nothing_is_dropped_there(env, panes, tmux, key):
+    if tmux:
+        env["TMUX"] = tmux
+    (signals(env) / f"{key}.resumewant").touch()
+    before = panes()
+    assert run_hook("sessionstart_notice.py", opening("resume"), env).returncode == 0
+    assert panes() == before
+
+
+def test_the_daemons_resume_in_another_pane_keeps_nothing_in_this_one(env, panes):
+    for key in ("8", "tmux-test_7", "4242_7"):
+        (signals(env) / f"{key}.resumewant").touch()
+    before = panes()
+    run_hook("sessionstart_notice.py", opening("resume"), env)
+    assert before - panes() == {f"7.{name}" for name in DROPPED}
+
+
+def test_a_session_whose_entrypoint_is_the_screen_drops_them_too(env, panes):
+    env["CLAUDE_CODE_ENTRYPOINT"] = "cli"
+    before = panes()
+    run_hook("sessionstart_notice.py", opening("resume"), env)
+    assert before - panes() == {f"7.{name}" for name in DROPPED}
+
+
 def test_another_session_drops_a_request_left_where_no_size_is(env, panes):
     (signals(env) / "7.ctx").unlink()
     run_hook("sessionstart_notice.py", opening("resume"), env)
@@ -261,10 +286,15 @@ def test_outside_tmux_another_session_drops_nothing(env, panes):
     assert panes() == before
 
 
-@pytest.mark.parametrize("payload", ["", "not json", "[]", "{}", opening("startup"), opening("compact"), opening(["resume"])],
-                         ids=["empty", "not json", "a list", "no source", "startup", "compact", "a source that is a list"])
-def test_any_other_session_start_drops_nothing_and_still_starts_the_daemon(env, panes, tmp_path, payload):
+@pytest.mark.parametrize("payload,entrypoint", [
+    ("", None), ("not json", None), ("[]", None), ("{}", None), (opening("startup"), None), (opening("compact"), None),
+    (opening(["resume"]), None), (opening("resume"), "sdk-cli"), (opening("resume"), "sdk-py"), (opening("resume"), "sdk-ts")],
+    ids=["empty", "not json", "a list", "no source", "startup", "compact", "a source that is a list", "claude -p",
+         "the Python SDK", "the TypeScript SDK"])
+def test_any_other_session_start_drops_nothing_and_still_starts_the_daemon(env, panes, tmp_path, payload, entrypoint):
     env["TMUX"] = "/private/tmp/tmux-501/default,4321,0"
+    if entrypoint:
+        env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
     before, started = panes(), tmp_path / "started"
     r = run_hook("sessionstart_notice.py", payload, env)
     assert r.returncode == 0 and r.stderr == ""
