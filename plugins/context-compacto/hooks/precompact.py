@@ -589,7 +589,7 @@ def _build_user_prompt(text):
     )
 
 
-def _summarize(model_id, text):
+def _summarize(model_id, text, mcp_flags=("--strict-mcp-config",)):
     """Run the claude CLI summarizer once. Return (summary|None, error|None)."""
     try:
         # Pin UTF-8 explicitly so Windows doesn't fall back to cp1252 (charmap)
@@ -599,12 +599,17 @@ def _summarize(model_id, text):
             [claude_bin, "-p", "--model", model_id,
              "--system-prompt", system_prompt,
              "--no-session-persistence", "--output-format", "text",
-             "--tools", ""],
+             # --tools "" drops only built-in tools, tool search included, so without
+             # --strict-mcp-config every MCP server's full tool schemas are sent too.
+             "--tools", "", *mcp_flags],
             input=_build_user_prompt(text), capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=240, env=summarizer_env
         )
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.strip(), None
+        # Claude Code refuses that flag where a managed-mcp.json is deployed, and an old one doesn't know it.
+        if mcp_flags and mcp_flags[0] in result.stderr:
+            return _summarize(model_id, text, mcp_flags=())
         # The CLI prints API errors (credit/subscription gates, overloads) to
         # STDOUT, not stderr, so capture both or the reason ends up empty.
         return None, (f"claude exit={result.returncode} "
