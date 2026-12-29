@@ -165,7 +165,7 @@ Automates that one keystroke. When armed, after every compaction a small daemon 
 >
 > One daemon drives one tmux server: the one `tmux` reaches where the daemon starts, or the one `COMPACTO_TMUX` names (e.g. `"tmux -L work"`), and it does nothing until that server is up. A session on any other server keeps its own signal files, which the daemon leaves alone, and its hooks don't count on that daemon. psmux on Windows is handled separately, see [Windows (psmux)](#windows-psmux).
 >
-> The hooks keep it running. Inside tmux every new session starts the daemon if none runs. When it dies, a tool call or finished turn in any open session on its tmux server starts it again about a minute later (`events.log` then says `daemon-revived`). They start the newest version installed, whichever one the session runs. A daemon you stopped with `Ctrl-C` stays off until a session starts or resumes.
+> The hooks keep it running. Inside tmux every new session starts the daemon if none runs. When it dies, a tool call or finished turn in any open session on its tmux server starts it again about a minute later (`events.log` then says `daemon-revived`). They start the newest version installed, whichever one the session runs. A daemon you turned off (the warning below says how) stays off until a session starts or resumes.
 
 ## Autonomous loop (auto-compact + continue) — advanced, unattended
 
@@ -211,7 +211,7 @@ fi
 
 Run the **same daemon** as auto-resume — it does all three jobs.
 
-**⚠ This is UNBOUNDED.** compact → resume → "continue" → context grows → compact … repeats with no cap and no human in it, until you **stop the daemon (`Ctrl-C`)** or run `/cc:autocompact off`. A daemon killed any other way comes back by itself (see above). It spends real tokens the whole time (your Max weekly allowance, or API credits). There is deliberately no auto-stop — *you* are the bound.
+**⚠ This is UNBOUNDED.** compact → resume → "continue" → context grows → compact … repeats with no cap and no human in it, until you **stop the daemon (`Ctrl-C`)** or run `/cc:autocompact off`. A daemon the hooks started has no terminal, so turn that one off with `touch ~/.claude/compacto-signals/.daemon.off; kill "$(cat ~/.claude/compacto-signals/.daemon.lock/pid)"`. A daemon killed any other way comes back by itself (see above). It spends real tokens the whole time (your Max weekly allowance, or API credits). There is deliberately no auto-stop — *you* are the bound.
 
 **Only auto-triggered compactions continue.** A manual `/compact` you run to inspect still auto-resumes but does **not** auto-send the message (the daemon only continues compactions it started). If a turn outlives that `/compact`'s fork, the daemon redoes the compaction, and the redo does continue.
 

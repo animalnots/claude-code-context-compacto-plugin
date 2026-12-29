@@ -26,6 +26,7 @@ Past force_handoff_at, the daemon hands off and compacts a pane whatever its win
 at an idle prompt. So on PostToolUse in a pane it watches, once the pane's exported context reaches
 that size, this tells Claude to hand off and end the turn: once a turn, and again each REMIND_STEP
 tokens more. <key>.forcenote holds the last such reminder, "session_id<TAB>prompt_id<TAB>context".
+It also tells the daemon which session runs there during that session's first turn.
 A session whose handoff never started, which the daemon names in <key>.nohandoff, keeps its window's
 own rule and is told nothing. Each reminder goes to the daemon's events.log, and so does, at most every
 SKIP_LOG_SECS, a turn past that size told nothing because its handoff never started, the daemon's
@@ -215,10 +216,10 @@ def _lock_holder_runs(lock, bash):
 
 def daemon_script():
     """The newest installed version's daemon. A session keeps the version it started with, so its own can be older than the
-    one that died."""
+    one that died. Claude Code keeps the folder of a version it replaced for weeks, with .orphaned_at in it."""
     own = pathlib.Path(__file__).resolve().parent / "compacto-resume-daemon.sh"
     installed = {tuple(map(int, d.name.split("."))): d / "hooks" / own.name for d in own.parents[2].iterdir()
-                 if VERSION_DIR.fullmatch(d.name) and (d / "hooks" / own.name).is_file()}
+                 if VERSION_DIR.fullmatch(d.name) and (d / "hooks" / own.name).is_file() and not (d / ".orphaned_at").exists()}
     return installed[max(installed)] if installed else own
 
 
@@ -253,14 +254,14 @@ def _last_daemon_drove_this_server():
 
 
 def revive_daemon():
-    """Starts the daemon again once it has died, unless you stopped it with Ctrl-C (.daemon.off). A new session does that too,
+    """Starts the daemon again once it has died, unless you turned it off (.daemon.off). A new session does that too,
     but a long turn in this one could fill its context before anyone opens a new one."""
     sig = signal_dir()
     if not os.environ.get("TMUX") or daemon_alive() or (sig / ".daemon.off").exists() or not _last_daemon_drove_this_server():
         return
     try:
-        # A daemon started by a hook writes this log as it starts and stops. So a restart by hand gets a minute to start its own,
-        # and a daemon that can't run isn't started at every tool call.
+        # A daemon touches this log as it stops, and one started by a hook writes it as it starts too. So a restart by hand
+        # gets a minute to start its own, and a daemon that can't run isn't started at every tool call.
         if time.time() - (sig / "daemon.log").stat().st_mtime < DAEMON_HEARTBEAT_MAX_AGE:
             return
     except FileNotFoundError:

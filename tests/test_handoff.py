@@ -408,9 +408,10 @@ def test_a_new_session_starts_the_daemon_at_once_even_after_ctrl_c(env, started)
                          ids=["a finished turn", "a resume"])
 def test_an_older_session_starts_the_newest_installed_daemon(env, started, tmp_path, hook, payload):
     cache = tmp_path / "cc"
-    for version in ("1.5.9", "1.5.29", "1.5.100", "1.6.0", "2.old"):
+    for version in ("1.5.9", "1.5.29", "1.5.100", "1.6.0", "1.7.0", "2.old"):
         shutil.copytree(HOOKS, cache / version / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
     (cache / "1.6.0" / "hooks" / DAEMON.name).unlink()
+    (cache / "1.7.0" / ".orphaned_at").touch()
     subprocess.run([sys.executable, str(cache / "1.5.29" / "hooks" / hook)], input=json.dumps(payload), text=True, env=env,
                    check=True, stdout=subprocess.DEVNULL, timeout=60)
     assert started() == str(cache.resolve() / "1.5.100" / "hooks" / DAEMON.name)

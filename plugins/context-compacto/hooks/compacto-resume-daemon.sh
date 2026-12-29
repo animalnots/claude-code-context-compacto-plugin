@@ -54,8 +54,11 @@
 #      still running. Invisible unless window-status-format prints #{@cc_state} (see README).
 #
 # Run ONE of these (serves every pane on the tmux server). Ctrl-C to stop —
-# stopping it is the off-switch for the whole autonomous loop. One that dies any
-# other way is started again by the plugin's hooks (see hooks/handoff.py).
+# stopping it is the off-switch for the whole autonomous loop. One the plugin's
+# hooks started has no terminal, so turn that one off with
+#   touch ~/.claude/compacto-signals/.daemon.off; kill "$(cat ~/.claude/compacto-signals/.daemon.lock/pid)"
+# (not kill -INT: bash drops one that comes just as a $(...) ends). One that dies
+# any other way is started again by the hooks (see hooks/handoff.py).
 #
 # Config (env):
 #   COMPACTO_SIGNAL_DIR      signal dir            (default ~/.claude/compacto-signals)
@@ -170,10 +173,15 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 echo $$ > "$LOCK/pid"
 rm -f "$SIGNAL_DIR/.daemon.off"
-stopped() { clear_markers; rm -rf "$LOCK"; echo "compacto-resume-daemon: stopped."; exit 0; }
-trap stopped TERM
+# The hooks of open sessions start no daemon in the minute after this touch, so there's time to start one by hand.
+stopped() { clear_markers; touch "$SIGNAL_DIR/daemon.log"; rm -rf "$LOCK"; echo "compacto-resume-daemon: stopped."; exit 0; }
+# The ")" lines are no typo. bash 5.2 can run a trap while it reads the next $(...), and then looks for the closing ")" in
+# the trap's text; without one there the signal is lost. At any other time "stopped" exits before bash reads that line.
+trap 'stopped
+)' TERM
 # handoff.py starts a daemon again when one has died, but not over .daemon.off: Ctrl-C is the off-switch.
-trap ': > "$SIGNAL_DIR/.daemon.off"; stopped' INT
+trap ': > "$SIGNAL_DIR/.daemon.off"; stopped
+)' INT
 
 # This server's pane tag, the one handoff.py's server_tag gives, asked of the server the tmux command reaches and
 # written to $LOCK/server for the hooks. Until the server answers this does nothing, heartbeat included: it can't
@@ -815,9 +823,12 @@ force_note() {
     FORCE_NOTED[$1]="${FORCE_NOTED[$1]:-} $2"
     evlog "$3"
 }
+# The transcript of the session this pane runs, as the hooks last named it: in .hooked when a turn ends, and in .forcenote
+# after a tool call past force_handoff_at. In a resumed session's first turn .hooked still names the session before it.
 hooked_transcript() {
-    local sess="" t d
-    [ -e "$SIGNAL_DIR/$key.hooked" ] && IFS= read -r sess < "$SIGNAL_DIR/$key.hooked"
+    local sess="" t d f="$SIGNAL_DIR/$key.hooked"
+    [ "$SIGNAL_DIR/$key.forcenote" -nt "$f" ] && f="$SIGNAL_DIR/$key.forcenote"
+    [ -e "$f" ] && IFS=$'\t' read -r sess _ < "$f"
     sess="${sess%$'\r'}"
     [ -n "$sess" ] || return 1
     for t in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$sess".jsonl; do
@@ -826,8 +837,8 @@ hooked_transcript() {
     done
     return 1
 }
-# Whether a tool call runs in the session whose turn last ended here, from its transcript. Also when that can't be
-# told, so a stop then waits out FORCE_STOP_WAIT rather than kill the call.
+# Whether a tool call runs in that session, from its transcript. Also when that can't be told, so a stop then waits out
+# FORCE_STOP_WAIT rather than kill the call.
 tool_call_running() {
     local t
     [ -n "$PYTHON" ] && t="$(hooked_transcript)" || return 0
@@ -839,8 +850,8 @@ nothing_written() {
     local t
     [ -n "$PYTHON" ] && t="$(hooked_transcript)" && "$PYTHON" "$HOOKS_DIR/slim_fork.py" nothing-written "$t"
 }
-# Whether the turn that runs, or else ran last, in the session whose turn last ended here has prompt id $1, from its
-# transcript. Not when that can't be told.
+# Whether the turn that runs, or else ran last, in that session has prompt id $1, from its transcript. Not when that can't
+# be told.
 turn_is() {
     local t id
     [ -n "$PYTHON" ] && t="$(hooked_transcript)" && id="$("$PYTHON" "$HOOKS_DIR/slim_fork.py" newest-prompt-id "$t")" \

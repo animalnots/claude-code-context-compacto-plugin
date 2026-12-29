@@ -626,6 +626,21 @@ def test_only_ctrl_c_keeps_the_hooks_from_starting_the_daemon_again(rig, sig, of
     assert not (rig.signals / ".daemon.off").exists()
 
 
+@pytest.mark.parametrize("sig", ["INT", "TERM"])
+def test_a_signal_that_comes_between_two_substitutions_still_stops_the_daemon(tmp_path, sig):
+    daemon = DAEMON.read_text()
+    lock, script = tmp_path / ".daemon.lock", tmp_path / "daemon.sh"
+    lock.mkdir()
+    script.write_text("\n".join([
+        "clear_markers() { :; }", re.search(r"^stopped\(\) .*", daemon, re.M).group(0),
+        *re.findall(r"^trap .*?(?:INT|TERM)$", daemon, re.S | re.M),
+        f'x="$(kill -{sig} $$; sleep 0.1)$(echo second)"', "echo runs on", ""]))
+    r = subprocess.run(["bash", str(script)], env=dict(os.environ, SIGNAL_DIR=str(tmp_path), LOCK=str(lock)),
+                       capture_output=True, text=True, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    assert (r.stdout, r.stderr, r.returncode) == ("compacto-resume-daemon: stopped.\n", "", 0)
+    assert not lock.exists() and (tmp_path / ".daemon.off").exists() is (sig == "INT")
+
+
 def test_a_daemon_whose_lock_names_another_one_leaves_it_that_lock(rig):
     rig.start("gloss", 1000)
     wait_beat(rig)
@@ -661,14 +676,28 @@ def test_hooks_that_fire_at_once_over_a_killed_daemons_lock_leave_one_daemon(rig
     finally:
         for p in running():
             os.kill(int(p), signal.SIGTERM)
+        end = time.time() + 10
+        while running() and time.time() < end:
+            time.sleep(0.05)
 
 
-def test_a_daemon_killed_during_a_long_turn_is_back_to_hand_off_after_it(rig):
-    rig.start("gloss=", 600000, session=SID, turn=4, revives=True)
+def test_a_tool_call_just_after_a_daemon_you_started_is_killed_leaves_the_restart_to_you(rig):
+    rig.start("gloss", 1000)
     wait_beat(rig)
     rig.daemon.terminate()
     rig.daemon.wait(timeout=10)
-    assert "IDLE" not in rig.events()
+    run_hook("handoff.py", {"hook_event_name": "PostToolUse", "session_id": SID},
+             dict(rig.env, TMUX=f"{rig.tmux[-1]},1,0", TMUX_PANE=rig.target))
+    assert "daemon-revived" not in rig.daemon_log()
+
+
+def test_a_daemon_killed_during_a_long_turn_is_back_to_hand_off_after_it(rig):
+    rig.start("gloss=", 600000, session=SID, turn=10, hooked=False, revives=True)
+    wait_beat(rig)
+    rig.daemon.terminate()
+    rig.daemon.wait(timeout=10)
+    assert "IDLE" not in rig.events() and "daemon-revived" not in rig.daemon_log()
+    os.utime(rig.signals / "daemon.log", (time.time() - 70, time.time() - 70))
     typed = rig.wait_typed(3, timeout=40)
     assert typed[:2] == ["/compact-handoff", "/compact"] and typed[2].startswith("/resume ")
     assert rig.daemon_log().count(f"daemon-revived {rig.target} pid=") == 1
@@ -1604,33 +1633,62 @@ def test_a_tool_call_that_runs_holds_the_esc_until_its_result_is_in(rig):
     assert "esc 1/3 (Claude was thinking)" in log
 
 
+@pytest.mark.parametrize("older,line,event", [
+    ("hooked", "{}\np-before\n", "PostToolUse"), ("forcenote", "{}\tp-before\t850000\n", "Stop")],
+    ids=["in its first turn", "in a later turn"])
+def test_a_stop_goes_by_the_session_that_runs_not_by_the_one_before_it(rig, older, line, event):
+    stops(rig, grace=1)
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, tool=5, hooked=False, daemon=False)
+    before = str(uuid.uuid4())
+    refused = {"type": "user", "promptId": "p-compact", "message": {"content": "<command-name>/compact</command-name>"}}
+    (rig.transcript.parent / f"{before}.jsonl").write_text(json.dumps(refused) + "\n")
+    rig.signal(older).write_text(line.format(before))
+    os.utime(rig.signal(older), (time.time() - 60, time.time() - 60))
+    rig.start_daemon()
+    wait_beat(rig)
+    run_hook("handoff.py", {"hook_event_name": event, "session_id": SID, "prompt_id": "p-1",
+                            "transcript_path": str(rig.transcript)}, dict(rig.env, TMUX_PANE=rig.target))
+    rig.wait_for("INTERRUPTED", timeout=30)
+    assert rig.times("ESC")[0] >= rig.times("TOOL_DONE")[0]
+
+
+def write_text(rig):
+    """Claude's first text of the turn that runs. Returns the time just before."""
+    now = time.time()
+    with rig.transcript.open("a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "I'm on it."}]}}) + "\n")
+    return now
+
+
 def test_a_turn_with_nothing_written_yet_gets_no_esc_until_something_is(rig):
     stops(rig, grace=1)
-    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="5")
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="60")
+    rig.wait_log("Claude hasn't written anything yet", timeout=30)
+    time.sleep(4)       # the daemon looks again meanwhile, and logs it only once
+    wrote = write_text(rig)
     rig.wait_for("INTERRUPTED", timeout=30)
-    assert rig.times("ESC")[0] >= rig.times("WROTE")[0]
-    log = rig.daemon_log()
-    assert log.count(f"force-stop-waiting {rig.target} ctx=850000 (Claude hasn't written anything yet)") == 1
-    assert "esc 1/3 (Claude was thinking)" in log
+    assert rig.times("ESC")[0] >= wrote
+    rig.wait_log("esc 1/3 (Claude was thinking)")
+    assert rig.daemon_log().count(f"force-stop-waiting {rig.target} ctx=850000 (Claude hasn't written anything yet)") == 1
 
 
 def test_a_turn_that_starts_writing_late_gets_its_grace_again(rig):
     stops(rig, grace=6)
     rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="60")
     rig.wait_log("Claude hasn't written anything yet", timeout=30)
-    with rig.transcript.open("a") as f:
-        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "I'm on it."}]}}) + "\n")
-    wrote = time.time()
+    wrote = write_text(rig)
     rig.wait_for("INTERRUPTED", timeout=30)
     assert rig.times("ESC")[0] - wrote > 3
 
 
 def test_a_dialog_over_a_turn_with_nothing_written_yet_still_takes_its_esc(rig):
     stops(rig, grace=1)
-    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, turn_dialog=True, writes_after="7")
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, turn_dialog=True, writes_after="60")
+    rig.wait_log("Claude hasn't written anything yet", timeout=30)
+    wrote = write_text(rig)
     rig.wait_for("INTERRUPTED", timeout=30)
     esc = rig.times("ESC")
-    assert len(esc) == 2 and esc[0] < rig.times("WROTE")[0] <= esc[1] and "DIALOG_CLOSED" in rig.events()
+    assert len(esc) == 2 and esc[0] < wrote <= esc[1] and "DIALOG_CLOSED" in rig.events()
 
 
 def test_a_message_that_starts_as_the_handoff_ends_is_not_pushed_back_into_the_box(rig):
