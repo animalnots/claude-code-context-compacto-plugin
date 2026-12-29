@@ -1615,10 +1615,14 @@ def test_a_turn_with_nothing_written_yet_gets_no_esc_until_something_is(rig):
 
 
 def test_a_turn_that_starts_writing_late_gets_its_grace_again(rig):
-    stops(rig, grace=4)
-    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="5")
+    stops(rig, grace=6)
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="60")
+    rig.wait_log("Claude hasn't written anything yet", timeout=30)
+    with rig.transcript.open("a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "I'm on it."}]}}) + "\n")
+    wrote = time.time()
     rig.wait_for("INTERRUPTED", timeout=30)
-    assert rig.times("ESC")[0] - rig.times("WROTE")[0] > 1.5
+    assert rig.times("ESC")[0] - wrote > 3
 
 
 def test_a_dialog_over_a_turn_with_nothing_written_yet_still_takes_its_esc(rig):
