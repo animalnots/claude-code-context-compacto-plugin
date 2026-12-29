@@ -26,6 +26,7 @@ Past force_handoff_at, the daemon hands off and compacts a pane whatever its win
 at an idle prompt. So on PostToolUse in a pane it watches, once the pane's exported context reaches
 that size, this tells Claude to hand off and end the turn: once a turn, and again each REMIND_STEP
 tokens more. <key>.forcenote holds the last such reminder, "session_id<TAB>prompt_id<TAB>context".
+It also tells the daemon which session runs there during that session's first turn.
 A session whose handoff never started, which the daemon names in <key>.nohandoff, keeps its window's
 own rule and is told nothing. Each reminder goes to the daemon's events.log, and so does, at most every
 SKIP_LOG_SECS, a turn past that size told nothing because its handoff never started, the daemon's
@@ -35,11 +36,15 @@ holds the last such reason and time.
 Config (~/.claude/precompact.conf): handoff_command=<skill or command> (default compact-handoff),
 force_handoff_at=<context tokens> (default 800000, 0 = off). The hook always exits 0 and prints
 nothing but that reminder, so it can't disturb a turn.
+
+On each of these events it also starts the daemon again if it has died.
 """
 import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 import time
 
@@ -55,6 +60,7 @@ REMIND_STEP = 50000
 # would never run a compaction left to them, so only a fresh one counts as a daemon that will.
 DAEMON_HEARTBEAT_MAX_AGE = 60
 SKIP_LOG_SECS = 300
+VERSION_DIR = re.compile(r"\d+(\.\d+)*")
 
 
 def signal_dir():
@@ -166,6 +172,103 @@ def daemon_drives_this_server():
         return tag == ""
     except (OSError, ValueError):
         return False
+
+
+def _bash():
+    """The bash to run the daemon with, or "" if there is none.
+
+    On Windows a bare "bash" resolves to System32's WSL launcher ahead of PATH,
+    and the daemon has to run in Git Bash, beside the psmux it drives.
+    """
+    if os.name != "nt":
+        return "bash"
+    if os.environ.get("COMPACTO_BASH"):
+        return os.environ["COMPACTO_BASH"]
+    git = shutil.which("git")  # ...\Git\cmd\git.exe
+    candidates = [pathlib.Path(git).resolve().parents[1] / "bin" / "bash.exe"] if git else []
+    candidates += [pathlib.Path(os.environ[v]) / "Git" / "bin" / "bash.exe"
+                   for v in ("ProgramW6432", "ProgramFiles") if os.environ.get(v)]
+    return next((str(c) for c in candidates if c.is_file()), "")
+
+
+def _lock_holder_runs(lock, bash):
+    """True if the pid in the daemon's lock is a live compacto-resume-daemon.
+
+    Same test the daemon uses to reclaim a stale lock: pid liveness alone lies
+    after a reboot (lock survives on disk, pid gets recycled), so match the
+    command line too.
+    """
+    try:
+        pid = int((lock / "pid").read_text().strip())
+        proc = pathlib.Path(f"/proc/{pid}/cmdline")
+        if os.name == "nt":
+            # The lock holds Git Bash's own pid, which only Git Bash's /proc resolves.
+            argv = [bash, "-c", 'cat "/proc/$1/cmdline"', "_", str(pid)]
+        elif proc.exists():
+            return "compacto-resume-daemon" in proc.read_bytes().decode("utf-8", "replace")
+        else:
+            argv = ["ps", "-p", str(pid), "-o", "command="]
+        cmd = subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
+        return "compacto-resume-daemon" in cmd
+    except Exception:
+        return False
+
+
+def daemon_script():
+    """The newest installed version's daemon. A session keeps the version it started with, so its own can be older than the
+    one that died. Claude Code keeps the folder of a version it replaced for weeks, with .orphaned_at in it."""
+    own = pathlib.Path(__file__).resolve().parent / "compacto-resume-daemon.sh"
+    installed = {tuple(map(int, d.name.split("."))): d / "hooks" / own.name for d in own.parents[2].iterdir()
+                 if VERSION_DIR.fullmatch(d.name) and (d / "hooks" / own.name).is_file() and not (d / ".orphaned_at").exists()}
+    return installed[max(installed)] if installed else own
+
+
+def start_daemon():
+    """Starts the resume daemon if none runs, and returns its pid, else None. Only where it can run at all: inside tmux, or
+    inside psmux on Windows with Git Bash installed."""
+    script, bash, sig = daemon_script(), _bash(), signal_dir()
+    if not (script.exists() and bash and os.environ.get("TMUX") and shutil.which("tmux")) \
+            or _lock_holder_runs(sig / ".daemon.lock", bash):
+        return None
+    sig.mkdir(parents=True, exist_ok=True)
+    log = sig / "daemon.log"
+    log.touch()
+    # Windows ignores start_new_session; there detaching means no console and a
+    # process group of its own.
+    detach = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+              if os.name == "nt" else {"start_new_session": True})
+    with open(log, "a") as fh:
+        # Detached so it outlives this hook and the session that spawned it.
+        # A lost race with another session's spawn is fine: the daemon's own
+        # singleton lock makes the loser exit cleanly.
+        return subprocess.Popen([bash, str(script)], stdin=subprocess.DEVNULL, stdout=fh, stderr=fh, **detach).pid
+
+
+def _last_daemon_drove_this_server():
+    """Whether .daemon.server, the last daemon's note of the tmux server it drove, names this session's. On psmux one daemon
+    drives every server and leaves no such note."""
+    try:
+        return (signal_dir() / ".daemon.server").read_text(encoding="utf-8").strip() == server_tag()
+    except FileNotFoundError:
+        return True
+
+
+def revive_daemon():
+    """Starts the daemon again once it has died, unless you turned it off (.daemon.off). A new session does that too,
+    but a long turn in this one could fill its context before anyone opens a new one."""
+    sig = signal_dir()
+    if not os.environ.get("TMUX") or daemon_alive() or (sig / ".daemon.off").exists() or not _last_daemon_drove_this_server():
+        return
+    try:
+        # A daemon touches this log as it stops, and one started by a hook writes it as it starts too. So a restart by hand
+        # gets a minute to start its own, and a daemon that can't run isn't started at every tool call.
+        if time.time() - (sig / "daemon.log").stat().st_mtime < DAEMON_HEARTBEAT_MAX_AGE:
+            return
+    except FileNotFoundError:
+        pass
+    pid = start_daemon()
+    if pid:
+        log_event(f"daemon-revived {pane_label()} pid={pid}")
 
 
 def pane_sizes(key):
@@ -416,8 +519,9 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        pass
+    for step in (main, revive_daemon):
+        try:
+            step()
+        except Exception:
+            pass
     sys.exit(0)

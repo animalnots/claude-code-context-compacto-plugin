@@ -11,8 +11,7 @@ It also revives compacto-resume-daemon.sh if it died (the daemon is a plain
 foreground process; an OOM kill or closed pane takes it out silently and every
 auto-compact/resume stops until someone notices). Every new session checks the
 daemon's own lock and respawns it when dead — announcing the restart, so deaths
-are visible instead of silent. Only where the daemon can run at all: inside
-tmux, or inside psmux on Windows with Git Bash installed.
+are visible instead of silent. Between two new sessions, handoff.py does.
 
 On /resume and /clear it drops what the pane's last session left for the daemon,
 its size (<key>.ctx) and a compaction Claude Code asked for there
@@ -25,8 +24,6 @@ it always exits 0, so it can never disrupt session start.
 import json
 import os
 import pathlib
-import shutil
-import subprocess
 import sys
 
 # A typed /resume runs the new session's status line only after this hook, but the old session's can still run after it too,
@@ -69,72 +66,13 @@ except Exception:
     pass
 
 
-def _bash() -> str:
-    """The bash to run the daemon with, or "" if there is none.
-
-    On Windows a bare "bash" resolves to System32's WSL launcher ahead of PATH,
-    and the daemon has to run in Git Bash, beside the psmux it drives.
-    """
-    if os.name != "nt":
-        return "bash"
-    if os.environ.get("COMPACTO_BASH"):
-        return os.environ["COMPACTO_BASH"]
-    git = shutil.which("git")  # ...\Git\cmd\git.exe
-    candidates = [pathlib.Path(git).resolve().parents[1] / "bin" / "bash.exe"] if git else []
-    candidates += [pathlib.Path(os.environ[v]) / "Git" / "bin" / "bash.exe"
-                   for v in ("ProgramW6432", "ProgramFiles") if os.environ.get(v)]
-    return next((str(c) for c in candidates if c.is_file()), "")
-
-
-def _daemon_alive(lock: pathlib.Path, bash: str) -> bool:
-    """True if the pid in the daemon's lock is a live compacto-resume-daemon.
-
-    Same test the daemon uses to reclaim a stale lock: pid liveness alone lies
-    after a reboot (lock survives on disk, pid gets recycled), so match the
-    command line too.
-    """
-    try:
-        pid = int((lock / "pid").read_text().strip())
-        proc = pathlib.Path(f"/proc/{pid}/cmdline")
-        if os.name == "nt":
-            # The lock holds Git Bash's own pid, which only Git Bash's /proc resolves.
-            argv = [bash, "-c", 'cat "/proc/$1/cmdline"', "_", str(pid)]
-        elif proc.exists():
-            return "compacto-resume-daemon" in proc.read_bytes().decode("utf-8", "replace")
-        else:
-            argv = ["ps", "-p", str(pid), "-o", "command="]
-        cmd = subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
-        return "compacto-resume-daemon" in cmd
-    except Exception:
-        return False
-
-
 try:
-    daemon = pathlib.Path(__file__).resolve().parent / "compacto-resume-daemon.sh"
-    signal_dir = pathlib.Path(
-        os.environ.get("COMPACTO_SIGNAL_DIR", "") or str(pathlib.Path.home() / ".claude" / "compacto-signals")
-    )
-    bash = _bash()
-    # The daemon only makes sense where this session's tmux server is reachable —
-    # skip outside tmux (plain terminals, SSH without tmux, Windows without Git Bash).
-    if daemon.exists() and bash and os.environ.get("TMUX") and shutil.which("tmux"):
-        if not _daemon_alive(signal_dir / ".daemon.lock", bash):
-            signal_dir.mkdir(parents=True, exist_ok=True)
-            log = signal_dir / "daemon.log"
-            # Windows ignores start_new_session; there detaching means no console and a
-            # process group of its own.
-            detach = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-                      if os.name == "nt" else {"start_new_session": True})
-            with open(log, "a") as fh:
-                # Detached so it outlives this hook and the session that spawned it.
-                # A lost race with another session's spawn is fine: the daemon's own
-                # singleton lock makes the loser exit cleanly.
-                proc = subprocess.Popen(
-                    [bash, str(daemon)], stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
-                    **detach,
-                )
-            note = f"context-compacto: resume daemon was not running — restarted (pid {proc.pid}, log {log})."
-            out["systemMessage"] = (out.get("systemMessage", "") + " " + note).strip()
+    import handoff
+    pid = handoff.start_daemon()
+    if pid:
+        note = (f"context-compacto: resume daemon was not running — restarted (pid {pid}, "
+                f"log {handoff.signal_dir() / 'daemon.log'}).")
+        out["systemMessage"] = (out.get("systemMessage", "") + " " + note).strip()
 except Exception:
     pass
 

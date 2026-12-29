@@ -117,7 +117,7 @@ Then re-run `/plugin install` if there are version changes.
 │       ├── hooks/
 │       │   ├── hooks.json              hook registration
 │       │   ├── precompact.py           hook entry point
-│       │   ├── handoff.py              tracks /compact-handoff runs for the daemon and the compaction guard
+│       │   ├── handoff.py              tracks /compact-handoff runs for the daemon and the compaction guard, and keeps the daemon running
 │       │   ├── pcconf.py               config helper for slash commands
 │       │   ├── rewrite_transcript.py   JSONL fork writer
 │       │   ├── slim_fork.py            the daemon's slim copy of a session at the context limit

@@ -401,7 +401,7 @@ def test_the_cli_checks_the_limit_and_writes_a_copy_with_the_subagents(tmp_path,
 
 
 @pytest.mark.parametrize("args", [(), ("make",), ("at-limit", "x"), ("other", "x"), ("no-tool-running",),
-                                  ("newest-prompt-id",), ("newest-prompt-id", "x", "y")])
+                                  ("nothing-written",), ("newest-prompt-id",), ("newest-prompt-id", "x", "y")])
 def test_the_cli_rejects_bad_arguments(args):
     assert run_cli(*args).returncode == 2
 
@@ -462,8 +462,9 @@ def test_a_tool_call_runs_until_its_result_is_written(tmp_path, rows, free):
     assert run_cli("no-tool-running", path).returncode == (0 if free else 1)
 
 
-def test_a_transcript_that_cannot_be_read_tells_nothing(tmp_path):
-    assert run_cli("no-tool-running", tmp_path / "missing.jsonl").returncode == 1
+@pytest.mark.parametrize("check", ["no-tool-running", "nothing-written"])
+def test_a_transcript_that_cannot_be_read_tells_nothing(tmp_path, check):
+    assert run_cli(check, tmp_path / "missing.jsonl").returncode == 1
 
 
 def stamped(e, prompt):
@@ -488,6 +489,49 @@ def test_the_newest_user_entry_names_the_turn(tmp_path, rows, prompt):
     assert slim_fork.newest_prompt_id(str(path)) == prompt
     r = run_cli("newest-prompt-id", path)
     assert (r.returncode, r.stdout) == ((0, f"{prompt}\n") if prompt else (1, ""))
+
+
+def reply(uid, parent, kind, text):
+    return entry("assistant", uid, parent, [{"type": kind, kind: text}], message_id="m1")
+
+
+ASKED = stamped(PROMPT, "p1")
+CALLED = [ASKED, call("a1", "u1", "t1"), stamped(answer("r1", "a1", "t1"), "p1")]
+ANSWERED = [ASKED, reply("a1", "u1", "text", "done")]
+
+
+def note(prompt, text):
+    """A user entry that Claude Code adds by itself, to a turn that runs or as a turn's own prompt."""
+    return stamped(entry("user", "n1", "a1", [{"type": "text", "text": text}], isMeta=True), prompt)
+
+
+@pytest.mark.parametrize("rows,nothing", [
+    ([ASKED], True),
+    ([ASKED, reply("a1", "u1", "thinking", "hm")], True),
+    ([ASKED, reply("a1", "u1", "text", " \n")], True),
+    (ANSWERED, False),
+    ([ASKED, call("a1", "u1", "t1")], False),
+    (CALLED, False),
+    ([ASKED, call("a1", "u1", "t1"), answer("r1", "a1", "t1")], False),
+    (CALLED + [reply("a2", "r1", "thinking", "hm")], False),
+    (CALLED + [note("p1", "Base directory for this skill")], False),
+    (ANSWERED + [note("p1", "Stop hook feedback")], False),
+    (ANSWERED + [stamped(entry("user", "u2", "a1", "go on"), "p2")], True),
+    (CALLED + [note("p2", "Another Claude session sent a message")], True),
+    (ANSWERED + [stamped(entry("user", "u2", "a1", "go on"), "p2"), note("p2", "<system-reminder>")], True),
+    ([ASKED, dict(reply("s1", "u1", "text", "found it"), isSidechain=True)], True),
+    ([ASKED, {"type": "attachment", "uuid": "at1", "parentUuid": "u1", "attachment": {"type": "hook_success"}}], True),
+    ([PROMPT, reply("a1", "u1", "text", "done"), entry("user", "u2", "a1", "go on")], True),
+    ([reply("a1", None, "text", "done")], False),
+    ([{"type": "custom-title", "customTitle": "x", "sessionId": SESSION}], False),
+], ids=["a prompt alone", "only thinking", "a blank text", "some text", "a call that runs", "a call's result",
+        "a result with no id", "thinking after a call", "a skill's text", "a stop hook's feedback", "the next prompt",
+        "another session's message", "a prompt and its reminder", "a subagent's reply", "a hook's output",
+        "prompts with no id", "a reply alone", "nothing to tell from"])
+def test_a_turn_has_nothing_written_until_a_text_or_a_call(tmp_path, rows, nothing):
+    path = write(tmp_path, rows)
+    assert slim_fork.nothing_written(str(path)) is nothing
+    assert run_cli("nothing-written", path).returncode == (0 if nothing else 1)
 
 
 def test_an_empty_or_unreadable_transcript_names_no_turn(tmp_path):
