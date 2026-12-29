@@ -164,6 +164,8 @@ Automates that one keystroke. When armed, after every compaction a small daemon 
 > Timing: a compaction returns you to an idle prompt, which is when the daemon types `/resume` — safe. If you manually `/compact` with half a line already typed, the injected `/resume` can interleave with it; v1 doesn't guard that edge. A fork made before the pane's last turn ended (say a prompt you typed during the compaction ran first) is not resumed, because that turn would be lost. With the statusline export and threshold compaction on (see below), the daemon compacts the pane afresh instead; a `=` window hands off afresh first, or, under its threshold, just drops the fork. Without them, or in a window with `!` in its name, it still resumes that fork.
 >
 > One daemon drives one tmux server: the one `tmux` reaches where the daemon starts, or the one `COMPACTO_TMUX` names (e.g. `"tmux -L work"`), and it does nothing until that server is up. A session on any other server keeps its own signal files, which the daemon leaves alone, and its hooks don't count on that daemon. psmux on Windows is handled separately, see [Windows (psmux)](#windows-psmux).
+>
+> The hooks keep it running. Inside tmux every new session starts the daemon if none runs. When it dies, a tool call or finished turn in any open session on its tmux server starts it again about a minute later (`events.log` then says `daemon-revived`). They start the newest version installed, whichever one the session runs. A daemon you stopped with `Ctrl-C` stays off until a session starts or resumes.
 
 ## Autonomous loop (auto-compact + continue) — advanced, unattended
 
@@ -209,7 +211,7 @@ fi
 
 Run the **same daemon** as auto-resume — it does all three jobs.
 
-**⚠ This is UNBOUNDED.** compact → resume → "continue" → context grows → compact … repeats with no cap and no human in it, until you **stop the daemon (`Ctrl-C`)** or run `/cc:autocompact off`. It spends real tokens the whole time (your Max weekly allowance, or API credits). There is deliberately no auto-stop — *you* are the bound.
+**⚠ This is UNBOUNDED.** compact → resume → "continue" → context grows → compact … repeats with no cap and no human in it, until you **stop the daemon (`Ctrl-C`)** or run `/cc:autocompact off`. A daemon killed any other way comes back by itself (see above). It spends real tokens the whole time (your Max weekly allowance, or API credits). There is deliberately no auto-stop — *you* are the bound.
 
 **Only auto-triggered compactions continue.** A manual `/compact` you run to inspect still auto-resumes but does **not** auto-send the message (the daemon only continues compactions it started). If a turn outlives that `/compact`'s fork, the daemon redoes the compaction, and the redo does continue.
 
@@ -238,9 +240,11 @@ A pane scrolled up in tmux copy-mode can't take keys, so it can't hand off. Once
 
 A turn that runs on is stopped. If it's still running 2 minutes after the pane is due (`COMPACTO_FORCE_STOP_GRACE`) and no handoff has started, the daemon presses Esc, and step 2 follows. A `/compact-handoff` already queued behind the turn runs as soon as the turn stops. Esc cancels a tool call that's running, so the daemon presses it only between tool calls, which it reads from the session's transcript. If no such moment comes within 5 more minutes (`COMPACTO_FORCE_STOP_WAIT`), it presses Esc anyway.
 
+A turn gets no Esc until Claude's first text or tool call is in the transcript. Before that, an Esc would put your message back in the input box, where the handoff would wait for it as for a draft. The context doesn't grow until then either, so the daemon just looks again 2 minutes later.
+
 The daemon presses one Esc at a time, more than 4 seconds apart, because two quick ones on an idle prompt open Claude Code's rewind menu, and it stops after 5. A dialog in the way takes the first Esc. So does a dialog left over a session at the context limit, since it would hide the prompt the slim copy needs. A pane that's scrolled up or compacting gets no Esc. An Esc leaves a draft of yours in the input box, and the handoff then waits for it (`handoff-held`).
 
-`events.log` records each Esc as `force-stop` with the reason it went then, `force-stop-waiting` while a running tool call holds it back, and `force-stop-failed` when the daemon stops trying. `force_stop=0` in `~/.claude/precompact.conf` turns the Esc off.
+`events.log` records each Esc as `force-stop` with the reason it went then, `force-stop-waiting` while a running tool call or a turn with nothing written yet holds it back, and `force-stop-failed` when the daemon stops trying. `force_stop=0` in `~/.claude/precompact.conf` turns the Esc off.
 
 A session whose handoff never starts (`/compact-handoff` isn't there, say) keeps its window's own rule instead, and Claude there gets no more reminders: a plain window gets `/compact`, Claude Code's own compaction included, a `!` window is left alone, and a `=` one goes on as above. A pane where no turn has ended under the handoff hooks yet keeps its window's own rule too. `events.log` records each reminder as `remind-sent`, and, at most every 5 minutes, `remind-skipped` with why a turn past `force_handoff_at` got none: the session's handoff never started, the daemon's heartbeat is stale, or Claude Code gave the tool call no prompt id.
 

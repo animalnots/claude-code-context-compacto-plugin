@@ -37,10 +37,10 @@
 #      the same way whatever its window's name, "!" included, and hooks/handoff.py asks Claude mid-turn
 #      to hand off and end its turn. If the turn still runs COMPACTO_FORCE_STOP_GRACE later with no handoff
 #      started, this stops it with Esc (force_stop=0 turns that off), so the handoff can run before the
-#      context fills. A session whose handoff never started, or a pane where no turn has
-#      ended under the handoff hooks yet, keeps its window's own rule. A handoff whose request is refused
-#      at the context limit runs in a slim copy of the session instead (hooks/slim_fork.py): this resumes
-#      the copy and hands off there.
+#      context fills, but not before Claude has written something in that turn. A session whose handoff
+#      never started, or a pane where no turn has ended under the handoff hooks yet, keeps its window's
+#      own rule. A handoff whose request is refused at the context limit runs in a slim copy of the
+#      session instead (hooks/slim_fork.py): this resumes the copy and hands off there.
 #
 #   3. POST-RESUME CONTINUE (resume_continue=<message>): after an auto-triggered
 #      compaction resumes, types <message> (e.g. "continue") so the task keeps
@@ -54,7 +54,8 @@
 #      still running. Invisible unless window-status-format prints #{@cc_state} (see README).
 #
 # Run ONE of these (serves every pane on the tmux server). Ctrl-C to stop —
-# stopping it is the off-switch for the whole autonomous loop.
+# stopping it is the off-switch for the whole autonomous loop. One that dies any
+# other way is started again by the plugin's hooks (see hooks/handoff.py).
 #
 # Config (env):
 #   COMPACTO_SIGNAL_DIR      signal dir            (default ~/.claude/compacto-signals)
@@ -168,7 +169,11 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     mkdir "$LOCK" 2>/dev/null || { echo "compacto-resume-daemon: cannot acquire lock $LOCK" >&2; exit 1; }
 fi
 echo $$ > "$LOCK/pid"
-trap 'clear_markers; rm -rf "$LOCK"; echo "compacto-resume-daemon: stopped."; exit 0' INT TERM
+rm -f "$SIGNAL_DIR/.daemon.off"
+stopped() { clear_markers; rm -rf "$LOCK"; echo "compacto-resume-daemon: stopped."; exit 0; }
+trap stopped TERM
+# handoff.py starts a daemon again when one has died, but not over .daemon.off: Ctrl-C is the off-switch.
+trap ': > "$SIGNAL_DIR/.daemon.off"; stopped' INT
 
 # This server's pane tag, the one handoff.py's server_tag gives, asked of the server the tmux command reaches and
 # written to $LOCK/server for the hooks. Until the server answers this does nothing, heartbeat included: it can't
@@ -178,9 +183,12 @@ ask_server() {
     local sock
     sock="$($TMUX_CMD display-message -p '#{socket_path}' 2>/dev/null)" || return 0
     SERVER_KNOWN=1; sock="${sock##*/}"
-    [ -n "$sock" ] && [ "$sock" != default ] || return 0
-    SERVER_TAG="tmux-$(printf '%s' "$sock" | LC_ALL=C tr -cd 'a-zA-Z0-9')"
-    printf '%s\n' "$SERVER_TAG" > "$LOCK/server"
+    if [ -n "$sock" ] && [ "$sock" != default ]; then
+        SERVER_TAG="tmux-$(printf '%s' "$sock" | LC_ALL=C tr -cd 'a-zA-Z0-9')"
+        printf '%s\n' "$SERVER_TAG" > "$LOCK/server"
+    fi
+    # Outlives this daemon: only that server's sessions start one again, or another server's could take it over.
+    printf '%s\n' "$SERVER_TAG" > "$SIGNAL_DIR/.daemon.server"
 }
 
 # handoff.py's daemon_conf reads values the same way; change both together.
@@ -738,7 +746,9 @@ limit_recover() {
 }
 # Past force_handoff_at, a turn that runs on with no handoff gets an Esc so the handoff can run before the context
 # fills: FORCE_STOP_GRACE later, to give handoff.py's mid-turn reminder its chance, and between tool calls, which an Esc
-# would kill, unless one still runs FORCE_STOP_WAIT after that. $1-$4: $key.handoff's state, session, start and prompt.
+# would kill, unless one still runs FORCE_STOP_WAIT after that. A turn with nothing written yet gets that grace again: an Esc
+# would put its prompt back in the input box, where every later step would wait for it as for someone's draft.
+# $1-$4: $key.handoff's state, session, start and prompt.
 force_stop() {
     local n="${cpane#%}" st="$1" sess="$2" started="$3" prompt="$4" now how=""
     now="$(date +%s)"
@@ -782,6 +792,11 @@ force_stop() {
         force_note "$n" waiting "force-stop-waiting $ctgt ctx=$cctx (a tool call is running)"
         return 0
     fi
+    if [ "$STATE" = busy ] && nothing_written; then
+        force_note "$n" unwritten "force-stop-waiting $ctgt ctx=$cctx (Claude hasn't written anything yet)"
+        FORCE_DUE[$n]="$now"
+        return 0
+    fi
     # An Esc ends a turn with no Stop, so nothing else would show that a turn ran after the finished handoff. A Stop
     # hook that keeps the handoff's own turn going doesn't count: that turn's entries keep the handoff's prompt id.
     [ "$st" = done ] && ! turn_is "$prompt" && printf '%s\n' "$prompt" > "$SIGNAL_DIR/$key.handoffspent"
@@ -817,6 +832,12 @@ tool_call_running() {
     local t
     [ -n "$PYTHON" ] && t="$(hooked_transcript)" || return 0
     ! "$PYTHON" "$HOOKS_DIR/slim_fork.py" no-tool-running "$t"
+}
+# Whether Claude has written no text and no tool call yet in that session's newest turn. Not when that can't be told, so a stop
+# then goes ahead as it would without this.
+nothing_written() {
+    local t
+    [ -n "$PYTHON" ] && t="$(hooked_transcript)" && "$PYTHON" "$HOOKS_DIR/slim_fork.py" nothing-written "$t"
 }
 # Whether the turn that runs, or else ran last, in the session whose turn last ended here has prompt id $1, from its
 # transcript. Not when that can't be told.
@@ -927,6 +948,9 @@ echo "compacto-resume-daemon: watching $SIGNAL_DIR (poll ${POLL}s, tmux='$TMUX_C
 clear_markers                                       # left behind by a daemon that was SIGKILLed
 
 while true; do
+    # Daemons started at the same moment over a dead one's lock can each take it for their own. All but the one it names leave.
+    holder=""; IFS= read -r holder 2>/dev/null < "$LOCK/pid"
+    [ "$holder" = "$$" ] || { echo "compacto-resume-daemon: pid ${holder:-unknown} holds the lock now; this instance is exiting." >&2; exit 0; }
     [ "$SERVER_KNOWN" = 1 ] || ask_server
     [ "$SERVER_KNOWN" = 1 ] || { sleep "$POLL"; continue; }
     { : > "$LOCK/heartbeat"; } 2>/dev/null   # precompact.py leaves compactions to this daemon only while it's fresh

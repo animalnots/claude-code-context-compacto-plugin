@@ -2,7 +2,10 @@ import importlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
+import sys
 import time
 
 import pytest
@@ -166,7 +169,7 @@ def test_outside_tmux_state_is_keyed_by_session_and_dropped_when_finished(env):
 
 
 def test_psmux_pane_key_carries_the_server_pid(env):
-    env["TMUX"] = "/tmp/psmux-4242/default,4242,0"
+    env.update(TMUX="/tmp/psmux-4242/default,4242,0", PATH="")
     run_hook("handoff.py", expansion(), env)
     assert read_fields(env, "4242_7")[0] == "running"
 
@@ -179,7 +182,7 @@ SERVERS = {"no tmux server": (None, "7"), "the default server": ("/private/tmp/t
 @pytest.mark.parametrize("tmux,key", SERVERS.values(), ids=SERVERS.keys())
 def test_a_pane_key_names_the_panes_server_unless_it_is_the_default_tmux_server(env, tmp_path, tmux, key):
     if tmux:
-        env["TMUX"] = tmux
+        env.update(TMUX=tmux, PATH="")
     transcript = tmp_path / "s1.jsonl"
     transcript.write_text("")
     run_hook("handoff.py", dict(expansion(), transcript_path=str(transcript)), env)
@@ -201,7 +204,7 @@ def test_the_readme_statusline_export_writes_the_size_under_the_key_the_hooks_us
     r = subprocess.run(["bash", "-c", readme_statusline_export()], env=dict(env, CTX="812345", MSG="700000"),
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0 and not r.stderr, r.stderr
-    run_hook("handoff.py", expansion(), env)
+    run_hook("handoff.py", expansion(), dict(env, PATH=""))
     assert sorted(f.name for f in signals(env).iterdir()) == [f"{key}.ctx", f"{key}.handoff"]
     server = key.rpartition("_")[0]
     assert (signals(env) / f"{key}.ctx").read_text() == "%7\t812345\t700000" + (f"\t{server}" if server else "") + "\n"
@@ -222,19 +225,32 @@ def opening(source):
 
 
 @pytest.fixture
-def panes(env, tmp_path):
-    """Files of pane 7 on every server and of pane 8, for the SessionStart hook. Its bash only notes the script it's given,
-    so no daemon starts."""
-    signals(env).mkdir()
-    for key in {key for _, key in SERVERS.values()} | {"8", ""}:
-        for name in DROPPED | {"compacting", "handoff", "hooked"}:
-            (signals(env) / f"{key}.{name}").write_text("x\n")
+def started(env, tmp_path):
+    """The script a hook in a tmux pane started. Its bash only notes the one it's given, so no daemon runs."""
     for name, does in (("bash", f"echo \"$1\" > '{tmp_path}/started'"), ("tmux", ":")):
         stub = tmp_path / "bin" / name
         stub.parent.mkdir(exist_ok=True)
         stub.write_text(f"#!/bin/sh\n{does}\n")
         stub.chmod(0o755)
-    env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
+    env.update(PATH=f"{tmp_path / 'bin'}:{env['PATH']}", TMUX="/private/tmp/tmux-501/default,4321,0")
+    note = tmp_path / "started"
+
+    def read():
+        end = time.time() + 10
+        while not (note.exists() and note.read_text()) and time.time() < end:
+            time.sleep(0.05)
+        return note.read_text().rstrip("\n")
+    return read
+
+
+@pytest.fixture
+def panes(env, started):
+    """Files of pane 7 on every server and of pane 8, for the SessionStart hook."""
+    del env["TMUX"]
+    signals(env).mkdir()
+    for key in {key for _, key in SERVERS.values()} | {"8", ""}:
+        for name in DROPPED | {"compacting", "handoff", "hooked"}:
+            (signals(env) / f"{key}.{name}").write_text("x\n")
     return lambda: {f.name for f in signals(env).iterdir()} - {"daemon.log"}
 
 
@@ -291,18 +307,113 @@ def test_outside_tmux_another_session_drops_nothing(env, panes):
     (opening(["resume"]), None), (opening("resume"), "sdk-cli"), (opening("resume"), "sdk-py"), (opening("resume"), "sdk-ts")],
     ids=["empty", "not json", "a list", "no source", "startup", "compact", "a source that is a list", "claude -p",
          "the Python SDK", "the TypeScript SDK"])
-def test_any_other_session_start_drops_nothing_and_still_starts_the_daemon(env, panes, tmp_path, payload, entrypoint):
+def test_any_other_session_start_drops_nothing_and_still_starts_the_daemon(env, panes, started, payload, entrypoint):
     env["TMUX"] = "/private/tmp/tmux-501/default,4321,0"
     if entrypoint:
         env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
-    before, started = panes(), tmp_path / "started"
+    before = panes()
     r = run_hook("sessionstart_notice.py", payload, env)
     assert r.returncode == 0 and r.stderr == ""
     assert panes() == before
-    end = time.time() + 10
-    while not (started.exists() and started.read_text()) and time.time() < end:
-        time.sleep(0.05)
-    assert started.read_text() == f"{HOOKS / 'compacto-resume-daemon.sh'}\n"
+    assert started() == str(DAEMON)
+
+
+DAEMON = HOOKS / "compacto-resume-daemon.sh"
+EVENTS = {"a typed handoff": expansion(), "a tool call": tool_call(), "a subagent's tool call": tool_call(agent="a20afdcdd"),
+          "a finished turn": stop(), "a failed turn": stop(event="StopFailure"), "a payload with no session": {}}
+
+
+@pytest.mark.parametrize("payload", EVENTS.values(), ids=EVENTS.keys())
+def test_any_hook_event_starts_a_daemon_that_died(env, started, payload):
+    r = run_hook("handoff.py", payload, env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    assert started() == str(DAEMON)
+    assert re.fullmatch(r"[-0-9]{10} [:0-9]{8} daemon-revived %7 pid=\d+\n", events(env))
+
+
+def left_behind(env, beat_age=None, pid=None, log_age=None):
+    """What a daemon left: its lock with its pid and last heartbeat, and its log, last written log_age seconds ago."""
+    lock = signals(env) / ".daemon.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(f"{pid or 99999999}\n")
+    for path, age in ((lock / "heartbeat", beat_age), (signals(env) / "daemon.log", log_age)):
+        if age is not None:
+            path.write_text("")
+            os.utime(path, (time.time() - age, time.time() - age))
+
+
+def test_a_daemon_that_was_killed_outright_is_started_again(env, started):
+    left_behind(env, beat_age=70, log_age=70)
+    run_hook("handoff.py", tool_call(), env)
+    assert started() == str(DAEMON) and "daemon-revived" in events(env)
+
+
+@pytest.mark.parametrize("why", ["a fresh heartbeat", "it runs but hasn't beaten", "stopped with Ctrl-C", "just stopped or started",
+                                 "outside tmux", "no tmux command", "no bash"])
+def test_no_daemon_is_started_where_one_runs_or_none_should(env, started, tmp_path, why):
+    lives = None
+    if why == "it runs but hasn't beaten":
+        script = tmp_path / "compacto-resume-daemon.sh"
+        script.write_text("sleep 60\n")
+        lives = subprocess.Popen(["/bin/sh", str(script)])
+    left_behind(env, beat_age=0 if why == "a fresh heartbeat" else 70, pid=lives and lives.pid,
+                log_age=50 if why == "just stopped or started" else 70)
+    if why == "stopped with Ctrl-C":
+        (signals(env) / ".daemon.off").touch()
+    if why == "outside tmux":
+        del env["TMUX"]
+    if why.startswith("no "):
+        (tmp_path / "bin" / why.split()[1]).unlink()
+        env["PATH"] = str(tmp_path / "bin")
+    try:
+        r = run_hook("handoff.py", tool_call(), env)
+    finally:
+        if lives:
+            lives.kill()
+            lives.wait()
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "") and "daemon-revived" not in events(env)
+
+
+@pytest.mark.parametrize("socket", ["default", "work"])
+@pytest.mark.parametrize("last", ["", "tmux-work"], ids=["the default server", "-L work"])
+def test_only_a_session_on_the_dead_daemons_server_starts_it_again(env, started, last, socket):
+    env["TMUX"] = f"/private/tmp/tmux-501/{socket},4321,0"
+    left_behind(env, beat_age=70, log_age=70)
+    (signals(env) / ".daemon.server").write_text(last + "\n")
+    run_hook("handoff.py", tool_call(), env)
+    assert ("daemon-revived" in events(env)) is (last == ("" if socket == "default" else "tmux-work"))
+
+
+def test_a_daemon_that_cannot_run_is_not_started_at_every_tool_call(env, started):
+    left_behind(env, beat_age=70, log_age=70)
+    for _ in range(3):
+        run_hook("handoff.py", tool_call(), env)
+    assert events(env).count("daemon-revived") == 1
+
+
+def test_a_new_session_outside_tmux_starts_no_daemon(env, started):
+    del env["TMUX"]
+    r = run_hook("sessionstart_notice.py", opening("startup"), env)
+    assert r.returncode == 0 and "resume daemon" not in r.stdout
+
+
+def test_a_new_session_starts_the_daemon_at_once_even_after_ctrl_c(env, started):
+    left_behind(env, beat_age=70, log_age=0)
+    (signals(env) / ".daemon.off").touch()
+    r = run_hook("sessionstart_notice.py", opening("startup"), env)
+    assert started() == str(DAEMON) and "resume daemon was not running" in json.loads(r.stdout)["systemMessage"]
+
+
+@pytest.mark.parametrize("hook,payload", [("handoff.py", stop()), ("sessionstart_notice.py", opening("resume"))],
+                         ids=["a finished turn", "a resume"])
+def test_an_older_session_starts_the_newest_installed_daemon(env, started, tmp_path, hook, payload):
+    cache = tmp_path / "cc"
+    for version in ("1.5.9", "1.5.29", "1.5.100", "1.6.0", "2.old"):
+        shutil.copytree(HOOKS, cache / version / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
+    (cache / "1.6.0" / "hooks" / DAEMON.name).unlink()
+    subprocess.run([sys.executable, str(cache / "1.5.29" / "hooks" / hook)], input=json.dumps(payload), text=True, env=env,
+                   check=True, stdout=subprocess.DEVNULL, timeout=60)
+    assert started() == str(cache.resolve() / "1.5.100" / "hooks" / DAEMON.name)
 
 
 def test_claude_running_the_handoff_skill_itself_records_running(env):

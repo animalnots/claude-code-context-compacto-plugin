@@ -46,6 +46,7 @@ ap.add_argument("--compact", default="ok")
 ap.add_argument("--hooked", action="store_true", help="this session runs the plugin's Stop hook")
 ap.add_argument("--old-hooks", action="store_true", help="its hooks are an older plugin's: Stop stamps the session but not "
                 "the turn, and SessionStart leaves the pane's files alone")
+ap.add_argument("--revives", action="store_true", help="its hooks find tmux, so one starts the daemon again when it died")
 ap.add_argument("--no-ctx", action="store_true", help="this session's statusline doesn't export its size")
 ap.add_argument("--statusline", default="0", help="seconds each run of the statusline command takes, or typed (it ends "
                 "once more keys are typed), comma-separated in order, the last repeating")
@@ -69,9 +70,14 @@ ap.add_argument("--turn-skill", action="store_true", help="the turn runs the han
 ap.add_argument("--turn-dialog", action="store_true", help="a dialog, with no spinner, stands over the turn")
 ap.add_argument("--permission", action="store_true", help="that dialog asks to run the turn's tool call, so an Esc "
                 "refuses the call, which ends the turn with no Stop")
+ap.add_argument("--writes-after", default="0", help="seconds into each such turn that Claude's first text is written, "
+                "comma-separated in order, the last repeating")
+ap.add_argument("--turn-typed", default="", help="the turn's prompt, when it was typed: an Esc before Claude has written "
+                "anything ends the turn and puts it back in the input box")
 ap.add_argument("--turn-prompt", default="", help="the turn's prompt_id, on each of its user entries (default: a new "
                 "one); a Stop hook that keeps the handoff's own turn going keeps the handoff's")
-ap.add_argument("--queued", default="", help="a command typed before the turn's first frame, run once it ends")
+ap.add_argument("--queued", default="", help="a command typed before the turn's first frame, run once it ends; or a "
+                "message, whose own turn starts with no idle frame in between")
 ap.add_argument("--deaf", action="store_true", help="an Esc doesn't end the turn")
 ap.add_argument("--compacting", default="", help="the busy spinner's text while a compaction runs, e.g. Compacting "
                 "conversation (Claude Code's own) or Running PreCompact hooks (the plugin's, run inside that hook)")
@@ -93,6 +99,7 @@ compacts = args.compact.split(",")
 limits = args.limit.split(",")
 statuslines = args.statusline.split(",")
 echo_delays = [float(d) for d in args.echo_after.split(",")]
+write_delays = [float(d) for d in args.writes_after.split(",")]
 # With a delay the fake reads the keys itself, and its box draws "shown", the part of the typed line on screen so far.
 raw = any(echo_delays) or args.raw or bool(args.turn)
 shown = ""
@@ -169,8 +176,10 @@ def turn_over():
 
 
 def hook(script, payload):
+    # Without a tmux on its PATH handoff.py starts no daemon, so a test has only the one it starts itself.
+    alone = script == "handoff.py" and not args.revives
     r = subprocess.run([sys.executable, str(HOOKS / script)], input=json.dumps(payload),
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60, env=dict(os.environ, PATH="") if alone else None)
     return r.stdout.strip()
 
 
@@ -197,6 +206,11 @@ def write_entries(*entries):
         for e in entries:
             f.write(json.dumps(dict(e, uuid=str(uuid.uuid4()), parentUuid=None, isSidechain=False, sessionId=session,
                                     timestamp=now)) + "\n")
+
+
+def write_text():
+    write_entries({"type": "assistant", "message": {"role": "assistant", "id": "m-text",
+                                                    "content": [{"type": "text", "text": "I'm on it."}]}})
 
 
 def refuse(prompt, text):
@@ -292,10 +306,14 @@ def tool_turn(handoff_skill):
     log("IDLE")
 
 
-def background_turn():
-    global dialog, queued
+def background_turn(typed=args.turn_typed):
+    global dialog, queued, shown
     prompt = args.turn_prompt or str(uuid.uuid4())
-    write_entries({"type": "user", "promptId": prompt, "message": {"role": "user", "content": "a task ended"}})
+    write_entries({"type": "user", "promptId": prompt, "message": {"role": "user", "content": typed or "a task ended"}})
+    write_at = time.time() + next_of(write_delays)
+    wrote = write_at <= time.time()
+    if wrote:
+        write_text()
     if args.turn_skill:
         tool_call(prompt, "Skill", {"skill": "compact-handoff"})
     if args.tool:
@@ -308,7 +326,8 @@ def background_turn():
     end = time.time() + args.turn
     answer_at = time.time() + args.tool if args.tool > 0 else None
     while not stopped and (left := end - time.time()) > 0:
-        if select.select([fd], [], [], left if answer_at is None else max(0.0, min(left, answer_at - time.time())))[0]:
+        due = [t - time.time() for t in (answer_at, None if wrote else write_at) if t is not None]
+        if select.select([fd], [], [], max(0.0, min([left, *due])))[0]:
             got = os.read(fd, 1024).decode(errors="replace")
             for _ in range(got.count("\x1b")):
                 log("ESC")
@@ -320,6 +339,10 @@ def background_turn():
                     stopped = True
             if got.replace("\x1b", "").strip():
                 log("TYPED_WHILE_BUSY " + got.replace("\x1b", "").strip())
+        if not wrote and time.time() >= write_at:
+            write_text()
+            wrote = True
+            log("WROTE")
         if answer_at is not None and time.time() >= answer_at:
             write_entries({"type": "user", "promptId": prompt, "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t-tool", "content": "ok"}]}})
@@ -327,8 +350,14 @@ def background_turn():
             log("TOOL_DONE")
     if stopped:
         log("INTERRUPTED")
+        if typed and not wrote and not args.tool:
+            shown = typed
+            log("PUT_BACK")
     else:
         stop(prompt)
+    if queued and not queued.startswith("/"):
+        text, queued = queued, ""
+        return background_turn(text)
     turn_over()
     log("IDLE")
     if queued:
@@ -389,7 +418,7 @@ def typed_lines():
         yield from sys.stdin
         return
     fd = sys.stdin.fileno()
-    line, due, delay = "", None, next_of(echo_delays)
+    line, due, delay = shown, None, next_of(echo_delays)
     while True:
         if select.select([fd], [], [], None if due is None else max(0.0, due - time.time()))[0]:
             for ch in os.read(fd, 1024).decode(errors="replace"):

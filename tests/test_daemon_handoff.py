@@ -18,7 +18,7 @@ import uuid
 
 import pytest
 
-from conftest import drawn, read_compact, run_hook
+from conftest import HOOKS, drawn, read_compact, run_hook
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DAEMON = ROOT / "plugins" / "context-compacto" / "hooks" / "compacto-resume-daemon.sh"
@@ -56,7 +56,8 @@ class Rig:
               compact="ok", old_hooks=False, done_for="3s", dialog=False, context=None, limit="no", suggest="",
               echo_after="0", faint_rule=False, blurred=False, session=None, raw=False, turn=0, tool=0,
               turn_skill=False, turn_dialog=False, queued="", deaf=False, stale_dialog=False, compacting="",
-              note="", permission=False, turn_prompt="", size=(120, 30), statusline="0"):
+              note="", permission=False, turn_prompt="", size=(120, 30), statusline="0", turn_typed="", writes_after="0",
+              revives=False):
         if session:
             # Where Claude Code keeps it, so the daemon can find it from the session id alone.
             moved = self.home / ".claude" / "projects" / "-w" / f"{session}.jsonl"
@@ -67,7 +68,7 @@ class Rig:
                "--msgs", str(msgs), "--handoff", handoff, "--resume", resume, "--compact", compact,
                "--done-for", done_for, "--limit", limit, "--suggest", suggest, "--echo-after", echo_after,
                "--turn", str(turn), "--tool", str(tool), "--queued", queued, "--note", note,
-               "--statusline", statusline] \
+               "--statusline", statusline, "--turn-typed", turn_typed, "--writes-after", writes_after] \
             + (["--hooked"] if hooked else []) + ([] if ctx else ["--no-ctx"]) \
             + (["--old-hooks"] if old_hooks else []) + (["--dialog"] if dialog else []) \
             + (["--faint-rule"] if faint_rule else []) + (["--blurred"] if blurred else []) \
@@ -75,7 +76,7 @@ class Rig:
             + (["--raw"] if raw else []) + (["--turn-skill"] if turn_skill else []) \
             + (["--turn-dialog"] if turn_dialog else []) + (["--deaf"] if deaf else []) \
             + (["--stale-dialog"] if stale_dialog else []) + (["--compacting", compacting] if compacting else []) \
-            + (["--permission"] if permission else []) + (["--turn-prompt", turn_prompt] if turn_prompt else [])
+            + (["--revives"] if revives else []) + (["--permission"] if permission else []) + (["--turn-prompt", turn_prompt] if turn_prompt else [])
         subprocess.run(self.tmux + ["new-session", "-d", "-s", "t", "-n", window, "-x", str(size[0]), "-y", str(size[1]),
                                     shlex.join(cmd)], env=self.env, check=True)
         self.target = subprocess.run(self.tmux + ["display-message", "-p", "-t", "t", "#{pane_id}"],
@@ -87,8 +88,10 @@ class Rig:
             self.start_daemon()
 
     def start_daemon(self):
+        # A suite run in the background ignores SIGINT, and bash can't trap what was ignored when it started.
         self.daemon = subprocess.Popen(["bash", str(DAEMON)], env=self.env, stdout=open(self.daemon_out, "w"),
-                                       stderr=subprocess.STDOUT)
+                                       stderr=subprocess.STDOUT,
+                                       preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 
     def keys(self, *keys):
         subprocess.run(self.tmux + ["send-keys", "-t", self.target, *keys], check=True)
@@ -603,6 +606,74 @@ def test_a_resume_the_session_swallowed_is_not_resent_after_the_turn_it_ran(rig)
     assert "resume-stale" in rig.daemon_log()
 
 
+def wait_beat(rig):
+    end = time.time() + 10
+    while not (rig.signals / ".daemon.lock" / "heartbeat").exists() and time.time() < end:
+        time.sleep(0.05)
+    assert (rig.signals / ".daemon.lock" / "heartbeat").exists()
+
+
+@pytest.mark.parametrize("sig,off", [(signal.SIGINT, True), (signal.SIGTERM, False)], ids=["Ctrl-C", "a kill"])
+def test_only_ctrl_c_keeps_the_hooks_from_starting_the_daemon_again(rig, sig, off):
+    rig.start("gloss", 1000)
+    wait_beat(rig)
+    rig.daemon.send_signal(sig)
+    assert rig.daemon.wait(timeout=10) == 0 and not (rig.signals / ".daemon.lock").exists()
+    assert (rig.signals / ".daemon.off").exists() is off
+    assert (rig.signals / ".daemon.server").read_text() == "\n"
+    rig.start_daemon()
+    wait_beat(rig)
+    assert not (rig.signals / ".daemon.off").exists()
+
+
+def test_a_daemon_whose_lock_names_another_one_leaves_it_that_lock(rig):
+    rig.start("gloss", 1000)
+    wait_beat(rig)
+    pid = rig.signals / ".daemon.lock" / "pid"
+    pid.write_text("1\n")
+    assert rig.daemon.wait(timeout=10) == 0 and pid.read_text() == "1\n"
+    assert "pid 1 holds the lock now" in rig.daemon_out.read_text()
+
+
+def test_hooks_that_fire_at_once_over_a_killed_daemons_lock_leave_one_daemon(rig):
+    rig.start("gloss", 1000, daemon=False)
+    lock = rig.signals / ".daemon.lock"
+    lock.mkdir()
+    (lock / "pid").write_text("99999999\n")
+    env = dict(rig.env, TMUX=f"{rig.tmux[-1]},1,0", TMUX_PANE=rig.target)
+    hooks = [subprocess.Popen([sys.executable, str(HOOKS / "handoff.py")], stdin=subprocess.PIPE, env=env) for _ in range(8)]
+    for h in hooks:
+        h.stdin.close()         # they all wait for this, so they start their daemons together
+    for h in hooks:
+        assert h.wait(timeout=30) == 0
+    pids = re.findall(r"daemon-revived \S+ pid=(\d+)", rig.daemon_log())
+
+    def running():
+        return [p for p in pids if str(DAEMON) in subprocess.run(["ps", "-p", p, "-o", "command="], capture_output=True,
+                                                                 text=True).stdout]
+    try:
+        wait_beat(rig)
+        end = time.time() + 15
+        while len(running()) != 1 and time.time() < end:
+            time.sleep(0.1)
+        time.sleep(1)
+        assert running() == [(lock / "pid").read_text().strip()]
+    finally:
+        for p in running():
+            os.kill(int(p), signal.SIGTERM)
+
+
+def test_a_daemon_killed_during_a_long_turn_is_back_to_hand_off_after_it(rig):
+    rig.start("gloss=", 600000, session=SID, turn=4, revives=True)
+    wait_beat(rig)
+    rig.daemon.terminate()
+    rig.daemon.wait(timeout=10)
+    assert "IDLE" not in rig.events()
+    typed = rig.wait_typed(3, timeout=40)
+    assert typed[:2] == ["/compact-handoff", "/compact"] and typed[2].startswith("/resume ")
+    assert rig.daemon_log().count(f"daemon-revived {rig.target} pid=") == 1
+
+
 def test_the_daemon_keeps_a_heartbeat_only_while_it_runs(rig):
     rig.start("gloss", 1000)
     beat = rig.signals / ".daemon.lock" / "heartbeat"
@@ -647,6 +718,7 @@ def test_a_daemon_on_another_tmux_server_compacts_and_resumes_its_pane_under_tha
     assert typed[0] == "/compact" and typed[1].startswith("/resume ")
     rig.wait_log(f"resume-confirmed {rig.target}@tmux-other ")
     assert (rig.signals / ".daemon.lock" / "server").read_text() == "tmux-other\n"
+    assert (rig.signals / ".daemon.server").read_text() == "tmux-other\n"
     assert not [p.name for p in rig.signals.iterdir() if p.name[0].isdigit()]
     log = rig.daemon_log()
     assert f"resume-sent {rig.target}@tmux-other {typed[1][len('/resume '):]}\n" in log
@@ -1530,6 +1602,50 @@ def test_a_tool_call_that_runs_holds_the_esc_until_its_result_is_in(rig):
     log = rig.daemon_log()
     assert f"force-stop-waiting {rig.target} ctx=850000 (a tool call is running)" in log
     assert "esc 1/3 (Claude was thinking)" in log
+
+
+def test_a_turn_with_nothing_written_yet_gets_no_esc_until_something_is(rig):
+    stops(rig, grace=1)
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="5")
+    rig.wait_for("INTERRUPTED", timeout=30)
+    assert rig.times("ESC")[0] >= rig.times("WROTE")[0]
+    log = rig.daemon_log()
+    assert log.count(f"force-stop-waiting {rig.target} ctx=850000 (Claude hasn't written anything yet)") == 1
+    assert "esc 1/3 (Claude was thinking)" in log
+
+
+def test_a_turn_that_starts_writing_late_gets_its_grace_again(rig):
+    stops(rig, grace=4)
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, writes_after="5")
+    rig.wait_for("INTERRUPTED", timeout=30)
+    assert rig.times("ESC")[0] - rig.times("WROTE")[0] > 1.5
+
+
+def test_a_dialog_over_a_turn_with_nothing_written_yet_still_takes_its_esc(rig):
+    stops(rig, grace=1)
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=60, turn_dialog=True, writes_after="7")
+    rig.wait_for("INTERRUPTED", timeout=30)
+    esc = rig.times("ESC")
+    assert len(esc) == 2 and esc[0] < rig.times("WROTE")[0] <= esc[1] and "DIALOG_CLOSED" in rig.events()
+
+
+def test_a_message_that_starts_as_the_handoff_ends_is_not_pushed_back_into_the_box(rig):
+    stops(rig, grace=1)
+    rig.start("gloss=", 600000, context=850000, session=SID, turn=7, turn_typed="can you add that rule", writes_after="6",
+              hooked=False, daemon=False)
+    finished_handoff(rig, True)
+    rig.start_daemon()
+    typed = rig.wait_typed(3, timeout=50)
+    assert typed[:2] == ["/compact-handoff", "/compact"] and typed[2].startswith("/resume ")
+    assert "PUT_BACK" not in rig.events() and "handoff-held" not in rig.daemon_log()
+
+
+def test_a_message_queued_behind_a_stopped_turn_is_not_pushed_back_into_the_box(rig):
+    stops(rig, grace=1, gap=1)
+    rig.start("gloss!", 300000, context=850000, session=SID, turn=8, queued="can you add that rule", writes_after="0,6")
+    typed = rig.wait_typed(2, timeout=50)
+    assert typed[:2] == ["/compact-handoff", "/compact"]
+    assert "INTERRUPTED" in rig.events() and "PUT_BACK" not in rig.events()
 
 
 def test_a_tool_call_that_runs_past_the_wait_is_stopped_all_the_same(rig):
